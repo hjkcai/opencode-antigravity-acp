@@ -11,7 +11,7 @@ const TOOL_ALIASES = {
   list: "list", ls: "list", list_dir: "list", list_directory: "list",
   search_web: "websearch", web_search: "websearch", websearch: "websearch",
   web_fetch: "webfetch", webfetch: "webfetch", read_url_content: "webfetch", fetch_url: "webfetch", browse_url: "webfetch",
-  task: "subagent", subagent: "subagent", spawn_subagent: "subagent", run_subagent: "subagent",
+  task: "subagent", subagent: "subagent", spawn_subagent: "subagent", run_subagent: "subagent", invoke_subagent: "subagent",
   update_steps: "todowrite",
 } as const
 
@@ -225,10 +225,10 @@ function nativeToolInput(name: NativeTool, update: AcpSessionUpdate, diff?: AcpD
       break
     }
     case "subagent": {
-      const agent = text(args, "agent", "name", "subagent_type")
-      const description = text(args, "description", "task", "prompt") ?? update.title
+      const agent = text(args, "agent", "name", "subagent_type", "TypeName")
+      const description = text(args, "description", "task", "prompt", "Role") ?? update.title
       const hasAcpSession = Array.isArray(update.content) && update.content.some((item) => record(item).type === "session")
-      if ((agent || description) && !hasAcpSession) return { agent, description }
+      if ((agent || description) && !hasAcpSession) return { agent, description, model: text(args, "Model"), prompt: text(args, "Prompt") }
       break
     }
     case "todowrite":
