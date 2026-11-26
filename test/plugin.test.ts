@@ -1,4 +1,4 @@
-import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
+import type { LanguageModelV3CallOptions, LanguageModelV3Usage } from "@ai-sdk/provider"
 import { afterEach, describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
@@ -14,6 +14,8 @@ import {
   resolveAgyBinary,
   type AcpDiscoveredModel,
   type AcpProcess,
+  type AcpContentBlock,
+  type AcpPromptResult,
   type AcpSessionUpdate,
 } from "../src/acp-client.js"
 import {
@@ -33,6 +35,7 @@ import {
 } from "../src/history-sanitizer.js"
 import { McpRelayServer } from "../src/mcp-relay.js"
 import { elicitationToQuestions, parseQuestionToolAnswers } from "../src/question-bridge.js"
+import { createAcpUserIdTag, markAcpSteerBoundary } from "../src/steering.js"
 import {
   SessionBridgeManager,
   quotaBucketForModel,
@@ -50,6 +53,7 @@ function makeMockCtx(initialStorage?: Record<string, unknown>) {
     },
     session: {
       get: () => Effect.succeed({ location: { directory: "/tmp/acp-test-dir" } }),
+      synthetic: () => Effect.void,
       update: () => Effect.void,
     },
     permission: {
@@ -76,6 +80,161 @@ async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
     await new Promise((r) => setTimeout(r, 10))
   }
 }
+
+function withUserIds(headers: LanguageModelV3CallOptions["headers"], input: LanguageModelV3CallOptions["prompt"], ids: readonly string[], boundary = false): LanguageModelV3CallOptions {
+  const providerOptions = {}
+  const tag = createAcpUserIdTag(providerOptions)
+  if (boundary) markAcpSteerBoundary(providerOptions)
+  let cursor = 0
+  const prompt = input.map((message) => message.role === "user"
+    ? { ...message, content: [...message.content, { type: "text" as const, text: tag + ids[cursor++] }] }
+    : message)
+  return { prompt, headers, providerOptions: { "antigravity-acp": providerOptions } }
+}
+
+function captureAdditionalUsage(ctx: ReturnType<typeof makeMockCtx>, bridge: SessionBridgeManager, afterGenerate?: () => Promise<void>) {
+  const recordings: LanguageModelV3Usage[] = []
+  ctx.session.generate = ({ sessionID, prompt }: { sessionID: string; prompt: string }) => Effect.promise(async () => {
+    const providerOptions = {}
+    expect(bridge.prepareUsageRecording(sessionID, "antigravity-acp", prompt, providerOptions)).toBe(true)
+    const result = await bridge.createLanguageModel("gemini-4-neon").doGenerate({
+      prompt: [],
+      headers: { "x-opencode-session-id": sessionID, "x-opencode-request-kind": "generate" },
+      providerOptions: { "antigravity-acp": providerOptions },
+    })
+    recordings.push(result.usage)
+    await afterGenerate?.()
+    const receipt = result.content.find((item) => item.type === "text")
+    return { text: receipt?.text }
+  })
+  return recordings
+}
+
+describe("OpenCode Steer", () => {
+  test("rebinds a running ACP shell, batches delivered user messages and retains both usages", async () => {
+    const original = Promise.withResolvers<AcpPromptResult>()
+    const steered = Promise.withResolvers<AcpPromptResult>()
+    const requests: Array<{ id: string; blocks: readonly AcpContentBlock[] }> = []
+    let update: (id: string, update: AcpSessionUpdate) => void = () => {}
+    let cancelled = 0
+    const ctx = makeMockCtx()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      createProc: ({ onUpdate }) => {
+        if (onUpdate) update = onUpdate
+        return {
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          newSession: async () => ({ sessionId: "agy-steer" }),
+          setModel: async () => {},
+          setMode: async () => {},
+          cancel: async () => { cancelled++; return true },
+          closeSession: async () => {},
+          dispose: async () => {},
+          prompt: (id: string, blocks: readonly AcpContentBlock[]) => {
+            requests.push({ id, blocks })
+            return requests.length === 1 ? original.promise : steered.promise
+          },
+        } as AcpProcess
+      },
+    })
+    const recordings = captureAdditionalUsage(ctx, bridge)
+    const sid = "ses-steer"
+    const headers = { "x-opencode-session-id": sid }
+    const user = (text: string) => ({ role: "user" as const, content: [{ type: "text" as const, text }] })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    try {
+      await bridge.setCodeMode(sid, false)
+      const first = await lm.doStream(withUserIds(headers, [user("start")], ["original"]))
+      update("agy-steer", { sessionUpdate: "tool_call", toolCallId: "shell", name: "run_command", kind: "execute", status: "in_progress", rawInput: { CommandLine: "sleep 1" } })
+      bridge.trackInboxUser(sid, "withdrawn", "steer")
+      expect((await readAllParts(first.stream)).at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "steer" } })
+      bridge.settleInboxUser(sid, "withdrawn", false)
+      const resumed = await lm.doStream(withUserIds(headers, [user("start")], ["original"], true))
+      expect(requests).toHaveLength(1)
+      bridge.trackInboxUser(sid, "queued", "steer")
+      expect((await readAllParts(resumed.stream)).at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "steer" } })
+      bridge.changeInboxDelivery(sid, "queued", "queue")
+      const afterQueue = await lm.doStream(withUserIds(headers, [user("start")], ["original"], true))
+      expect(requests).toHaveLength(1)
+      bridge.trackInboxUser(sid, "original", "steer")
+      expect(bridge.getState(sid).busy).toBe(true)
+      bridge.changeInboxDelivery(sid, "queued", "steer")
+      bridge.trackInboxUser(sid, "no-longer-pending", "steer")
+      bridge.settleInboxUser(sid, "no-longer-pending", false)
+      bridge.trackInboxUser(sid, "second", "steer")
+      expect((await readAllParts(afterQueue.stream)).at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "steer" } })
+      bridge.settleInboxUser(sid, "queued", true)
+      bridge.settleInboxUser(sid, "second", true)
+      const next = await lm.doStream(withUserIds(headers, [user("start"), user("same text"), user("same text")], ["original", "queued", "second"]))
+      expect(requests).toEqual([
+        { id: "agy-steer", blocks: [{ type: "text", text: "start" }] },
+        { id: "agy-steer", blocks: [{ type: "text", text: "same text" }, { type: "text", text: "same text" }] },
+      ])
+      original.resolve({ stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 20, cachedReadTokens: 200, thoughtTokens: 9, totalTokens: 320 } })
+      await Promise.resolve()
+      expect(bridge.getState(sid).busy).toBe(true)
+      update("agy-steer", { sessionUpdate: "tool_call_update", toolCallId: "shell", name: "run_command", status: "completed", rawOutput: "done" })
+      update("agy-steer", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "steered" } })
+      update("agy-steer", { sessionUpdate: "usage_update", used: 245 })
+      steered.resolve({ stopReason: "end_turn", usage: { inputTokens: 50, outputTokens: 15, cachedReadTokens: 350, thoughtTokens: 4, totalTokens: 415 } })
+      const parts = await readAllParts(next.stream)
+      expect(parts.filter((part) => part.type === "tool-result")).toHaveLength(1)
+      expect(parts.find((part) => part.type === "text-delta")?.delta).toBe("steered")
+      expect(recordings).toMatchObject([{
+        inputTokens: { noCache: 100, cacheRead: 370, total: 470 },
+        outputTokens: { total: 20, text: 11, reasoning: 9 },
+      }])
+      expect(parts.at(-1)).toMatchObject({ type: "finish", usage: {
+        inputTokens: { noCache: 50, cacheRead: 180, total: 230 },
+        outputTokens: { total: 15, text: 11, reasoning: 4 },
+      } })
+      expect(requests).toHaveLength(2)
+      expect(cancelled).toBe(0)
+    } finally {
+      original.resolve({})
+      steered.resolve({})
+      await bridge.disposeAll()
+    }
+  })
+
+  test("forwards all delivered inputs and their attachments on the first ACP request", async () => {
+    const sent: Array<readonly AcpContentBlock[]> = []
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      createProc: () => ({
+        isClosed: false,
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "agy-cold" }),
+        setModel: async () => {},
+        setMode: async () => {},
+        dispose: async () => {},
+        prompt: async (_id: string, blocks: readonly AcpContentBlock[]) => {
+          sent.push(blocks)
+          return { stopReason: "end_turn" }
+        },
+      }) as AcpProcess,
+    })
+    const sid = "ses-cold-steer"
+    try {
+      expect(bridge.hasSession(sid)).toBe(false)
+      for (const id of ["first", "second"]) {
+        bridge.trackInboxUser(sid, id, "steer")
+        bridge.settleInboxUser(sid, id, true)
+      }
+      await bridge.setCodeMode(sid, false)
+      const options = withUserIds({ "x-opencode-session-id": sid }, [
+        { role: "user", content: [{ type: "text", text: "earlier" }, { type: "file", data: new Uint8Array([1, 2, 3]), mediaType: "image/png" }] },
+        { role: "user", content: [{ type: "text", text: "later" }] },
+      ], ["first", "second"])
+      const response = await bridge.createLanguageModel("gemini-4-neon").doStream(options)
+      await readAllParts(response.stream)
+      expect(sent).toEqual([[{ type: "text", text: "earlier" }, { type: "image", data: "AQID", mimeType: "image/png" }, { type: "text", text: "later" }]])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+})
 
 describe("resolveAgyBinary & missing binary handling", () => {
   test("respects AGY_BIN env override", () => {
@@ -396,6 +555,65 @@ describe("SessionBridgeManager native ACP tool results", () => {
     ])
   })
 
+  test("publishes complete agy step lists as native Todo updates", async () => {
+    const steps = [
+      { title: "Prepare", status: "done" },
+      { title: "Review", status: "in_progress" },
+      { title: "Send", status: "pending" },
+      { title: "Archive", status: "skipped" },
+      { title: "Verify", status: "failed" },
+    ]
+    const revised = [{ title: "Review", status: "done" }, ...steps.slice(2)]
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", toolCallId: "first", name: "update_steps", status: "in_progress", args: { steps } },
+      { sessionUpdate: "tool_call_update", toolCallId: "first", status: "completed" },
+      { sessionUpdate: "tool_call", toolCallId: "second", name: "update_steps", status: "in_progress", rawInput: { steps } },
+      { sessionUpdate: "tool_call_update", toolCallId: "second", status: "completed", rawInput: { steps: revised } },
+      { sessionUpdate: "tool_call", toolCallId: "late", name: "update_steps", status: "in_progress" },
+      { sessionUpdate: "tool_call_update", toolCallId: "late", status: "completed" },
+      { sessionUpdate: "tool_call_update", toolCallId: "late", rawInput: { steps: [steps[0]] } },
+    ])
+
+    const todos = [
+      { content: "Prepare", status: "completed" },
+      { content: "Review", status: "in_progress" },
+      { content: "Send", status: "pending" },
+      { content: "Archive", status: "cancelled" },
+      { content: "Verify", status: "cancelled" },
+    ]
+    const calls = parts.filter((p) => p.type === "tool-call")
+    expect(calls.map((p) => [p.toolCallId, p.toolName, p.providerExecuted, JSON.parse(p.input)])).toEqual([
+      [ACP_NATIVE_TOOL_ID_PREFIX + "first", "todowrite", true, { todos }],
+      [ACP_NATIVE_TOOL_ID_PREFIX + "second", "todowrite", true, { todos: [{ content: "Review", status: "completed" }, ...todos.slice(2)] }],
+      [ACP_NATIVE_TOOL_ID_PREFIX + "late", "todowrite", true, { todos: todos.slice(0, 1) }],
+    ])
+    const results = parts.filter((p) => p.type === "tool-result")
+    expect(results.map((p) => [p.toolCallId, p.toolName, p.isError])).toEqual(calls.map((p) => [p.toolCallId, "todowrite", false]))
+    expect(results[0].result).toEqual({ type: "content", value: [{ type: "text", text: JSON.stringify(steps, null, 2) }] })
+    expect(parts.some((p) => p.type === "reasoning-delta")).toBe(false)
+  })
+
+  test("keeps failed and unrecognized step lists out of the native Todo history", async () => {
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", toolCallId: "empty", name: "update_steps", status: "in_progress", rawInput: { steps: [] } },
+      { sessionUpdate: "tool_call_update", toolCallId: "empty", status: "failed", rawOutput: "steps must not be empty" },
+      { sessionUpdate: "tool_call", toolCallId: "unknown", name: "update_steps", status: "completed", rawInput: { steps: [
+        { title: "Known", status: "pending" },
+        { title: "Unknown", status: "paused" },
+      ] } },
+      { sessionUpdate: "tool_call", toolCallId: "unfinished", name: "update_steps", status: "in_progress", rawInput: { steps: [{ title: "Wait", status: "pending" }] } },
+    ])
+
+    const results = parts.filter((p) => p.type === "tool-result")
+    expect(results.map((p) => [p.toolName, p.isError])).toEqual([
+      ["acp_update_steps", true],
+      ["acp_update_steps", false],
+      ["acp_update_steps", true],
+    ])
+    expect(results[0].result).toBe("steps must not be empty")
+    expect(parts.filter((p) => p.type === "tool-call").map((p) => p.toolName)).toEqual(results.map((p) => p.toolName))
+  })
+
   test("formats unknown ACP tools as display-only blocks and keeps media", async () => {
     const rawOutput = { message: "Rendered", metadata: { dimensions: [800, 600] } }
     const parts = await streamToolUpdates([
@@ -580,6 +798,9 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
       status: "in_progress",
       rawInput: { CommandLine: "pwd" },
     })
+    const rejectedTodo = await (bridge as any).handleIncomingMcpCall("sess-active", "todowrite", { todos: [] }, new AbortController().signal)
+    expect(rejectedTodo).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("update_steps") }] })
+    expect(turnObj.pendingMcpCalls.size).toBe(1)
 
     const streamReaderPromise = readAllParts(activeStream)
     await bridge.disposeAll()
@@ -887,7 +1108,10 @@ describe("History sanitizer & cross-model context handoff", () => {
     bridge.updateContextSnapshot("thin-sess", {
       systemText: "",
       agent: "build",
-      tools: { read: { description: "r", input: { type: "object" } } },
+      tools: {
+        read: { description: "r", input: { type: "object" } },
+        todowrite: { description: "Update the host Todo list", input: { type: "object" } },
+      },
     })
     expect(bridge.getState("thin-sess").relayedToolCount).toBe(0)
 
@@ -2835,7 +3059,8 @@ describe("Token/context window usage reporting", () => {
 
   function makeUsageBridge(promptImpl: (onUpdate: any) => (sid: string, prompt: any[]) => Promise<any>) {
     let onUpdateRef: any
-    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+    const ctx = makeMockCtx()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
       createProc: ({ onUpdate }) => {
         onUpdateRef = onUpdate
         return {
@@ -2855,7 +3080,7 @@ describe("Token/context window usage reporting", () => {
         } as any
       },
     })
-    return { bridge, getOnUpdate: () => onUpdateRef }
+    return { bridge, ctx, getOnUpdate: () => onUpdateRef }
   }
 
   test("a) session/prompt usage wins over usage_update (used:0 and used=input+output)", async () => {
@@ -2949,6 +3174,89 @@ describe("Token/context window usage reporting", () => {
       const parts = await readAllParts(res.stream)
       const finish = parts.find((p) => p.type === "finish")
       expect(finish.usage.inputTokens.total).toBeUndefined()
+      await bridge.disposeAll()
+    }
+  })
+
+  test("records cumulative tool-loop usage while the assistant step carries the actual context size", async () => {
+    let calls = 0
+    const { bridge, ctx } = makeUsageBridge((onUpdate) => async (sid: string) => {
+      calls++
+      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 14361 })
+      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 14965 })
+      return { stopReason: "end_turn", usage: { inputTokens: 21038, outputTokens: 771, cachedReadTokens: 36942, cachedWriteTokens: 0, thoughtTokens: 597, totalTokens: 58751 } }
+    })
+    const recordings = captureAdditionalUsage(ctx, bridge)
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    try {
+      const { stream } = await lm.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Update the steps" }] }],
+        headers: { "x-opencode-session-id": "ses-usage-tool-loop" },
+      })
+      const parts = await readAllParts(stream)
+      expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "end_turn" }, usage: {
+        inputTokens: { total: 14194, noCache: 14194, cacheRead: 0, cacheWrite: 0 },
+        outputTokens: { total: 771, text: 174, reasoning: 597 },
+      } })
+      expect(recordings).toEqual([{
+        inputTokens: { total: 43786, noCache: 6844, cacheRead: 36942, cacheWrite: 0 },
+        outputTokens: { total: 0, text: 0, reasoning: 0 },
+      }])
+      expect(calls).toBe(1)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("preserves the reported totals when the host cannot record additional usage", async () => {
+    const { bridge, ctx } = makeUsageBridge((onUpdate) => async (sid: string) => {
+      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 200 })
+      return { stopReason: "end_turn", usage: { inputTokens: 50, outputTokens: 20, cachedReadTokens: 550, totalTokens: 620 } }
+    })
+    ctx.session.generate = () => Effect.fail(new Error("Session accounting unavailable"))
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    try {
+      const { stream } = await lm.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Update the steps" }] }],
+        headers: { "x-opencode-session-id": "ses-usage-accounting-fallback" },
+      })
+      expect((await readAllParts(stream)).at(-1)).toMatchObject({ type: "finish", usage: {
+        inputTokens: { total: 600, noCache: 50, cacheRead: 550 },
+        outputTokens: { total: 20 },
+      } })
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("reload settles additional usage once, including when ACP only reports reasoning output", async () => {
+    const localResult = Promise.withResolvers<void>()
+    const receipt = Promise.withResolvers<void>()
+    const { bridge, ctx } = makeUsageBridge((onUpdate) => async (sid: string) => {
+      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 200 })
+      return { stopReason: "end_turn", usage: { inputTokens: 300, thoughtTokens: 20 } }
+    })
+    const recordings = captureAdditionalUsage(ctx, bridge, async () => {
+      localResult.resolve()
+      await receipt.promise
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    try {
+      const { stream } = await lm.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Update the steps" }] }],
+        headers: { "x-opencode-session-id": "ses-usage-reload" },
+      })
+      const parts = readAllParts(stream)
+      await localResult.promise
+      const disposing = bridge.disposeAll()
+      receipt.resolve()
+      await disposing
+      expect(recordings).toMatchObject([{ inputTokens: { total: 120, noCache: 120 }, outputTokens: { total: 0, reasoning: 0 } }])
+      expect((await parts).filter((p) => p.type === "finish")).toMatchObject([{ finishReason: { raw: "end_turn" }, usage: {
+        inputTokens: { total: 180, noCache: 180 }, outputTokens: { total: 20, reasoning: 20 },
+      } }])
+    } finally {
+      receipt.resolve()
       await bridge.disposeAll()
     }
   })

@@ -470,6 +470,7 @@ export function buildAgySpawnEnv(
 }
 
 export class AcpProcess {
+  private pendingInteractions = 0
   private proc: ChildProcessWithoutNullStreams
   private nextId = 1
   private pending = new Map<number, PendingRpc>()
@@ -691,12 +692,30 @@ export class AcpProcess {
     }
   }
 
-  private async handleServerRequest(id: number | string, method: string, params: any): Promise<void> {
+  get awaitingInteraction(): boolean {
+    return this.pendingInteractions > 0
+  }
+
+  private async handleServerRequest(id: number | string, method: string, params: unknown): Promise<void> {
+    if (method !== "session/request_permission" && method !== "elicitation/create") {
+      this.write({ jsonrpc: "2.0", id, error: { code: -32601, message: `Unsupported client method: ${method}` } })
+      return
+    }
+
+    this.pendingInteractions++
+    try {
+      await this.replyToInteraction(id, method, params)
+    } finally {
+      this.pendingInteractions--
+    }
+  }
+
+  private async replyToInteraction(id: number | string, method: "session/request_permission" | "elicitation/create", params: unknown): Promise<void> {
     if (method === "session/request_permission") {
       try {
         const outcome: AcpPermissionOutcome = this.options.onPermissionRequest
           ? await this.options.onPermissionRequest(params as AcpPermissionRequestParams)
-          : await this.fallbackAutoSelect(params)
+          : await this.fallbackAutoSelect(params as AcpPermissionRequestParams)
         this.write({ jsonrpc: "2.0", id, result: { outcome } })
       } catch (err) {
         this.options.onLog?.("warn", "onPermissionRequest failed; auto-cancelling", {
@@ -711,27 +730,18 @@ export class AcpProcess {
       return
     }
 
-    if (method === "elicitation/create") {
-      let result: AcpElicitationResponse
-      try {
-        result = this.options.onElicitation
-          ? await this.options.onElicitation((params ?? {}) as AcpElicitationRequestParams)
-          : { action: "decline" }
-      } catch (err) {
-        this.options.onLog?.("warn", "onElicitation failed; cancelling", {
-          error: err instanceof Error ? err.message : String(err),
-        })
-        result = { action: "cancel" }
-      }
-      this.write({ jsonrpc: "2.0", id, result })
-      return
+    let result: AcpElicitationResponse
+    try {
+      result = this.options.onElicitation
+        ? await this.options.onElicitation((params ?? {}) as AcpElicitationRequestParams)
+        : { action: "decline" }
+    } catch (err) {
+      this.options.onLog?.("warn", "onElicitation failed; cancelling", {
+        error: err instanceof Error ? err.message : String(err),
+      })
+      result = { action: "cancel" }
     }
-
-    this.write({
-      jsonrpc: "2.0",
-      id,
-      error: { code: -32601, message: `Unsupported client method: ${method}` },
-    })
+    this.write({ jsonrpc: "2.0", id, result })
   }
 
   private async fallbackAutoSelect(params: AcpPermissionRequestParams): Promise<AcpPermissionOutcome> {

@@ -12,6 +12,7 @@ const TOOL_ALIASES = {
   search_web: "websearch", web_search: "websearch", websearch: "websearch",
   web_fetch: "webfetch", webfetch: "webfetch", read_url_content: "webfetch", fetch_url: "webfetch", browse_url: "webfetch",
   task: "subagent", subagent: "subagent", spawn_subagent: "subagent", run_subagent: "subagent",
+  update_steps: "todowrite",
 } as const
 
 const KIND_TO_TOOLS = {
@@ -20,6 +21,14 @@ const KIND_TO_TOOLS = {
   execute: ["shell"],
   search: ["grep"],
   fetch: ["webfetch"],
+} as const
+
+const ACP_STEP_STATUSES = {
+  pending: "pending",
+  in_progress: "in_progress",
+  done: "completed",
+  skipped: "cancelled",
+  failed: "cancelled",
 } as const
 
 type NativeTool = (typeof TOOL_ALIASES)[keyof typeof TOOL_ALIASES]
@@ -115,6 +124,7 @@ export function nativeToolOutput(update: AcpSessionUpdate, name: string, isError
   const args = record(update.rawInput)
   const plan = /^acp_(create|write)_plan$/.test(name) ? text(args, "plan", "Plan", "content", "Content") : undefined
   const todos = name === "acp_todowrite" ? formatTodos(args.todos ?? args.Todos) : undefined
+  const steps = name === "todowrite" ? rawJson(args.steps) : undefined
   if (name.startsWith("acp_")) {
     const onlyText = rawText !== undefined && Object.keys(output).length === 1
     appendText(content, typeof raw === "string" || onlyText ? rawText : rawJson(raw))
@@ -125,7 +135,7 @@ export function nativeToolOutput(update: AcpSessionUpdate, name: string, isError
     appendText(content, list)
     if (!content.some((item) => item.type === "text") && exitCode === undefined) appendText(content, rawJson(raw))
   }
-  appendText(content, plan ?? todos)
+  appendText(content, plan ?? todos ?? steps)
   if (name === "shell" && typeof exitCode === "number" && exitCode !== 0) {
     const reported = content.some((item) => item.type === "text" && /(?:exit(?:ed)?(?: with)?(?: code)?\s+)-?\d+/i.test(item.text))
     if (!reported) appendText(content, `Exit code ${exitCode}`)
@@ -221,7 +231,24 @@ function nativeToolInput(name: NativeTool, update: AcpSessionUpdate, diff?: AcpD
       if ((agent || description) && !hasAcpSession) return { agent, description }
       break
     }
+    case "todowrite":
+      if (update.status === "completed") return todoInput(args.steps)
+      break
   }
+}
+
+function todoInput(steps: unknown): Record<string, unknown> | undefined {
+  if (!Array.isArray(steps)) return
+  const todos = []
+  for (const item of steps) {
+    const step = record(item)
+    const content = text(step, "title")
+    const status = ownValue(ACP_STEP_STATUSES, text(step, "status"))
+    // 部分清单会替换上一次成功的完整清单，因此遇到未知步骤时保留原始回显。
+    if (!content?.trim() || !status) return
+    todos.push({ content, status })
+  }
+  return { todos }
 }
 
 function appendText(content: DisplayContent[], text: string | undefined): void {
