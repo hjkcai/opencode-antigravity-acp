@@ -1,10 +1,4 @@
-import type {
-  LanguageModelV3,
-  LanguageModelV3CallOptions,
-  LanguageModelV3FinishReason,
-  LanguageModelV3StreamPart,
-  LanguageModelV3Usage,
-} from "@ai-sdk/provider"
+import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3Content, LanguageModelV3FinishReason, LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/provider"
 import type { Plugin } from "@opencode/plugin/effect"
 import { Effect } from "effect"
 import {
@@ -24,6 +18,7 @@ import {
   type AcpSessionUpdate,
 } from "./acp-client.js"
 import {
+  ACP_NATIVE_TOOL_ID_PREFIX,
   ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
   buildTextOnlyHandoffPromptBlocks,
@@ -33,6 +28,7 @@ import {
   isSyntheticRestartAfterError,
 } from "./history-sanitizer.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
+import { mergeToolUpdate, nativeEditInput, nativeToolDiffs, nativeToolDisplay, nativeToolOutput } from "./native-tool-display.js"
 import {
   elicitationToQuestions,
   parseQuestionToolAnswers,
@@ -41,6 +37,8 @@ import {
 
 /** OpenCode's built-in tool that asks the user questions. */
 const OPENCODE_QUESTION_TOOL = "question"
+const ACP_TOOL_METADATA = { [ACP_PROVIDER_ID]: { acp: true } }
+const NATIVE_TOOL_FINAL_STATUS = new Set(["completed", "failed", "error", "cancelled"])
 
 export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
 
@@ -129,10 +127,9 @@ interface ActiveTurn {
   openTextId?: string
   openReasoningId?: string
   partSeq: number
-  readonly activeNativeTools: Map<string, string>
-  /** Searchable title/name/input of native tool calls, to find agy's ask_question call. */
-  nativeToolText?: Map<string, string>
-  readonly relayedUpdateIds: Set<string>
+  readonly activeNativeTools: Map<string, AcpSessionUpdate>
+  readonly ignoredNativeToolIds: Set<string>
+  readonly toolDisplay: "blocks" | "reasoning"
   readonly pendingMcpCalls: Map<string, PendingMcpCall>
   readonly dispatchedCallIds: Set<string>
   flushTimer?: ReturnType<typeof setTimeout>
@@ -144,6 +141,7 @@ interface ActiveTurn {
 
 interface BridgeSession {
   readonly sessionID: string
+  readonly auxiliary?: true
   cwd: string
   mode: AcpMode
   codeModeEnabled: boolean
@@ -383,23 +381,6 @@ function acpToolsSignatureFor(s: BridgeSession): string {
   const snap = s.contextSnapshot
   if (!snap) return "code:__missing__"
   return `code:${snap.toolSignature}`
-}
-
-function extractToolContentText(update: AcpSessionUpdate): unknown {
-  if (update.rawOutput !== undefined) return update.rawOutput
-  if (Array.isArray(update.content)) {
-    const texts: string[] = []
-    for (const block of update.content as any[]) {
-      if (block?.type === "text" && typeof block.text === "string") texts.push(block.text)
-      else if (block?.content?.type === "text" && typeof block.content.text === "string") {
-        texts.push(block.content.text)
-      } else {
-        texts.push(JSON.stringify(block))
-      }
-    }
-    if (texts.length > 0) return texts.join("\n")
-  }
-  return { status: update.status ?? "completed", title: update.title }
 }
 
 export class SessionBridgeManager {
@@ -1083,7 +1064,11 @@ export class SessionBridgeManager {
 
   async handleInterrupt(sessionID: string, reason = "Cancelled"): Promise<void> {
     const s = this.sessions.get(sessionID)
-    if (!s?.activeTurn) return
+    if (s) await this.interruptTurn(s, reason)
+  }
+
+  private async interruptTurn(s: BridgeSession, reason: string): Promise<void> {
+    if (!s.activeTurn) return
     const turn = s.activeTurn
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
@@ -1120,8 +1105,8 @@ export class SessionBridgeManager {
       } catch {}
     }
     this.finishControllerWithError(turn, new Error(reason))
-    s.activeTurn = undefined
-    this.notifyChanged(sessionID)
+    if (s.activeTurn === turn) s.activeTurn = undefined
+    if (!s.auxiliary) this.notifyChanged(s.sessionID)
   }
 
   private finishTurnCleanStop(
@@ -1156,8 +1141,8 @@ export class SessionBridgeManager {
     turn.pendingMcpCalls.clear()
     turn.dispatchedCallIds.clear()
 
-    this.closeOpenBlocks(turn)
     this.finishUnconfirmedNativeTools(turn)
+    this.closeOpenBlocks(turn)
     const textId = `t_${++turn.partSeq}`
     const meta = local
       ? { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } }
@@ -1434,7 +1419,7 @@ export class SessionBridgeManager {
       if (s.proc && !s.proc.isClosed) {
         proc = s.proc
         reusedLiveProc = true
-      } else if (spare && !spare.proc.isClosed && spare.cwd === s.cwd && !spare.holder.owner) {
+      } else if (!s.auxiliary && spare && !spare.proc.isClosed && spare.cwd === s.cwd && !spare.holder.owner) {
         this.warmSpare = undefined
         spare.holder.owner = s
         proc = spare.proc
@@ -1484,7 +1469,7 @@ export class SessionBridgeManager {
             ]
           : []
 
-        const storedId = s.acpSessionId ?? (await this.runStorageGet(s.sessionID))
+        const storedId = s.auxiliary ? undefined : s.acpSessionId ?? (await this.runStorageGet(s.sessionID))
         if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
         if (this.disposed) throw new PluginDisposedError()
         let res: any
@@ -1538,7 +1523,7 @@ export class SessionBridgeManager {
         // persist immediately so LRU eviction keeps a resumable id.
         if (freshSession && opts?.markFreshHandoff && storedId) {
           s.pendingFreshHandoff = true
-        } else {
+        } else if (!s.auxiliary) {
           await this.runStorageSet(s.sessionID, s.acpSessionId)
         }
 
@@ -1603,7 +1588,7 @@ export class SessionBridgeManager {
     if (this.disposed || !s.proc || !s.acpSessionId) {
       throw new PluginDisposedError()
     }
-    this.notifyChanged(s.sessionID)
+    if (!s.auxiliary) this.notifyChanged(s.sessionID)
     return { proc: s.proc, acpSessionId: s.acpSessionId, freshSession }
   }
 
@@ -1616,7 +1601,7 @@ export class SessionBridgeManager {
     disposedByBridge = false,
   ): void {
     this.activeProcs.delete(proc)
-    this.untrackWarmedIdle(s.sessionID)
+    if (!s.auxiliary) this.untrackWarmedIdle(s.sessionID)
     if (
       disposedByBridge ||
       this.disposed ||
@@ -1663,7 +1648,7 @@ export class SessionBridgeManager {
       s.activeTurn = undefined
     }
     if (s.proc === proc) s.proc = undefined
-    this.notifyChanged(s.sessionID)
+    if (!s.auxiliary) this.notifyChanged(s.sessionID)
   }
 
   private async handlePermissionRequest(
@@ -1786,7 +1771,7 @@ export class SessionBridgeManager {
     toolCallIdHint?: string,
   ): Promise<Array<string[] | undefined> | undefined> {
     const turn = s.activeTurn
-    if (!turn || !s.contextSnapshot?.tools[OPENCODE_QUESTION_TOOL]) {
+    if (!turn || turn.toolDisplay === "reasoning" || !s.contextSnapshot?.tools[OPENCODE_QUESTION_TOOL]) {
       this.diag(s, "question bridge: OpenCode question tool unavailable")
       return undefined
     }
@@ -1830,13 +1815,13 @@ export class SessionBridgeManager {
     hint?: string,
   ): string | undefined {
     if (hint && turn.activeNativeTools.has(hint)) return hint
-    const open = [...turn.activeNativeTools.keys()]
+    const open = [...turn.activeNativeTools.entries()]
     const firstQuestion = questions[0]?.question
     if (firstQuestion) {
-      const byText = open.find((id) => turn.nativeToolText?.get(id)?.includes(firstQuestion))
-      if (byText) return byText
+      const byText = open.find(([, update]) => JSON.stringify(update.rawInput ?? {}).includes(firstQuestion) || update.title?.includes(firstQuestion))
+      if (byText) return byText[0]
     }
-    return open.find((id) => /ask_question/i.test(turn.nativeToolText?.get(id) ?? ""))
+    return open.find(([, update]) => /ask_question/i.test(`${update.name ?? ""}\n${update.title ?? ""}`))?.[0]
   }
 
   private async handleIncomingMcpCall(
@@ -1847,7 +1832,7 @@ export class SessionBridgeManager {
   ): Promise<McpCallToolResult> {
     const s = this.sessions.get(sessionID)
     const turn = s?.activeTurn
-    if (!s || !turn) {
+    if (!s || !turn || turn.toolDisplay === "reasoning") {
       return {
         content: [{ type: "text", text: "No active Antigravity turn to execute OpenCode tool." }],
         isError: true,
@@ -1977,6 +1962,7 @@ export class SessionBridgeManager {
     turn: ActiveTurn,
     abortSignal: AbortSignal | undefined,
     onStart: (controller: ReadableStreamDefaultController<LanguageModelV3StreamPart>) => void,
+    onCancel = (reason: string) => this.interruptTurn(s, reason),
   ): ReadableStream<LanguageModelV3StreamPart> {
     let stepController: ReadableStreamDefaultController<LanguageModelV3StreamPart> | undefined
     return new ReadableStream<LanguageModelV3StreamPart>({
@@ -1986,22 +1972,22 @@ export class SessionBridgeManager {
         if (abortSignal) {
           const onAbort = () => {
             if (turn.controller === stepController) {
-              void this.handleInterrupt(s.sessionID, "Aborted")
+              void onCancel("Aborted")
             }
           }
           if (abortSignal.aborted) {
             onAbort()
-          } else {
-            abortSignal.addEventListener("abort", onAbort, { once: true })
-            turn.controllerCleanup = () => abortSignal.removeEventListener("abort", onAbort)
+            return
           }
+          abortSignal.addEventListener("abort", onAbort, { once: true })
+          turn.controllerCleanup = () => abortSignal.removeEventListener("abort", onAbort)
         }
         controller.enqueue({ type: "stream-start", warnings: [] })
         onStart(controller)
       },
       cancel: () => {
         if (turn.controller === stepController) {
-          void this.handleInterrupt(s.sessionID, "Stream cancelled")
+          void onCancel("Stream cancelled")
         }
       },
     })
@@ -2039,6 +2025,8 @@ export class SessionBridgeManager {
   }
 
   private finishControllerWithError(turn: ActiveTurn, error: Error): void {
+    this.finishUnconfirmedNativeTools(turn)
+    this.closeOpenBlocks(turn)
     const ctrl = this.detachController(turn)
     if (!ctrl) {
       turn.bufferedParts.push({ type: "error", error })
@@ -2053,6 +2041,7 @@ export class SessionBridgeManager {
   private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
     const kind = update.sessionUpdate
     if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
+      if (s.auxiliary) return
       const title = update.title.trim()
       if (s.lastTitleSent !== title) {
         s.lastTitleSent = title
@@ -2076,30 +2065,8 @@ export class SessionBridgeManager {
     if (!turn || turn.abortedOnApiError) return
 
     if (kind === "agent_thought_chunk") {
-      const text = (update.content as any)?.text
-      if (typeof text !== "string" || text.length === 0) return
-      if (turn.openTextId) {
-        const tid = turn.openTextId
-        turn.openTextId = undefined
-        this.emitPart(turn, {
-          type: "text-end",
-          id: tid,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-        })
-      }
-      if (!turn.openReasoningId) {
-        turn.openReasoningId = `r_${++turn.partSeq}`
-        this.emitPart(turn, {
-          type: "reasoning-start",
-          id: turn.openReasoningId,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-        })
-      }
-      this.emitPart(turn, {
-        type: "reasoning-delta",
-        id: turn.openReasoningId,
-        delta: text,
-      })
+      const content = update.content
+      if (content && "text" in content && content.text) this.emitReasoning(turn, content.text)
       return
     }
 
@@ -2113,7 +2080,7 @@ export class SessionBridgeManager {
           // Fatal/auth-level: trip the global breaker and tear the session down.
           const rec = this.tripCircuitBreaker(text, "global")
           s.lastError = rec.reason
-          void this.runStorageRemove(s.sessionID)
+          if (!s.auxiliary) void this.runStorageRemove(s.sessionID)
 
           const proc = s.proc
           const sid = s.acpSessionId
@@ -2155,7 +2122,7 @@ export class SessionBridgeManager {
             "quota_cooldown",
           )
         }
-        this.notifyChanged(s.sessionID)
+        if (!s.auxiliary) this.notifyChanged(s.sessionID)
         return
       }
 
@@ -2184,105 +2151,107 @@ export class SessionBridgeManager {
       return
     }
 
-    if (kind === "tool_call" || kind === "tool_call_update") {
-      const callId = String(update.toolCallId ?? "")
-      if (!callId || turn.relayedUpdateIds.has(callId)) return
-
-      const status = String(update.status ?? "")
-      // OpenCode requires the result to use the name emitted on the call.
-      let displayName = turn.activeNativeTools.get(callId)
-      if (displayName === undefined) {
-        const name = String(update.name ?? update.kind ?? "tool")
-        // Relayed MCP calls already have their own OpenCode tool parts.
-        if (name.startsWith("mcp_oc_")) {
-          turn.relayedUpdateIds.add(callId)
-          return
-        }
-        if (kind !== "tool_call") return
-
-        this.closeOpenBlocks(turn)
-        displayName = `acp_${name}`
-        turn.activeNativeTools.set(callId, displayName)
-        const rawInput = update.rawInput ?? update.args ?? {}
-        const jsonInput = JSON.stringify(rawInput)
-        ;(turn.nativeToolText ??= new Map()).set(callId, `${name}\n${update.title ?? ""}\n${jsonInput}`)
-        this.emitPart(turn, {
-          type: "tool-input-start",
-          id: callId,
-          toolName: displayName,
-          providerExecuted: true,
-        })
-        this.emitPart(turn, {
-          type: "tool-input-delta",
-          id: callId,
-          delta: jsonInput,
-        })
-        this.emitPart(turn, {
-          type: "tool-input-end",
-          id: callId,
-        })
-        this.emitPart(turn, {
-          type: "tool-call",
-          toolCallId: callId,
-          toolName: displayName,
-          input: jsonInput,
-          providerExecuted: true,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-        })
-      }
-
-      if (status === "completed" || status === "failed" || status === "error" || status === "cancelled") {
-        turn.activeNativeTools.delete(callId)
-        const isError = status !== "completed"
-        const resultPayload = extractToolContentText(update)
-        this.emitPart(turn, {
-          type: "tool-result",
-          toolCallId: callId,
-          toolName: displayName,
-          result: (resultPayload ?? { status }) as any,
-          isError,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-        })
-
-        // If any relayed OpenCode tool calls were waiting for this native tool to settle, flush them now!
-        if (turn.pendingMcpCalls.size > 0) {
-          this.tryFlushToolCalls(s, turn)
-        }
-      }
-    }
+    if (kind === "tool_call" || kind === "tool_call_update") this.handleNativeToolUpdate(s, turn, update)
   }
 
-  /** Closes agy's ask_question call; the OpenCode question part shows the answer. */
-  private settleNativeToolForUserInput(turn: ActiveTurn, toolCallId: string): void {
-    const toolName = turn.activeNativeTools.get(toolCallId)
-    if (toolName === undefined) return
-    turn.activeNativeTools.delete(toolCallId)
-    turn.relayedUpdateIds.add(toolCallId)
+  private emitReasoning(turn: ActiveTurn, text: string): void {
+    if (turn.openTextId) this.closeOpenBlocks(turn)
+    if (!turn.openReasoningId) {
+      turn.openReasoningId = `r_${++turn.partSeq}`
+      this.emitPart(turn, { type: "reasoning-start", id: turn.openReasoningId, providerMetadata: ACP_TOOL_METADATA })
+    }
+    this.emitPart(turn, { type: "reasoning-delta", id: turn.openReasoningId, delta: text })
+  }
+
+  private handleNativeToolUpdate(s: BridgeSession, turn: ActiveTurn, update: AcpSessionUpdate): void {
+    const id = update.toolCallId
+    if (!id || turn.ignoredNativeToolIds.has(id)) return
+    const previous = turn.activeNativeTools.get(id)
+    // Relayed MCP calls already have their own OpenCode tool parts.
+    if (update.name?.startsWith("mcp_oc_")) {
+      turn.activeNativeTools.delete(id)
+      turn.ignoredNativeToolIds.add(id)
+      if (previous && turn.pendingMcpCalls.size > 0) this.tryFlushToolCalls(s, turn)
+      return
+    }
+    if (!previous && update.sessionUpdate !== "tool_call") return
+
+    // ACP can supply renderer arguments late, and OpenCode can end a step while a tool is still running.
+    const snapshot = mergeToolUpdate(previous, update)
+    turn.activeNativeTools.set(id, snapshot)
+    if (!NATIVE_TOOL_FINAL_STATUS.has(snapshot.status ?? "")) return
+    this.finishNativeTool(turn, id, snapshot, snapshot.status !== "completed")
+    if (turn.pendingMcpCalls.size > 0) this.tryFlushToolCalls(s, turn)
+  }
+
+  private callNativeTool(turn: ActiveTurn, id: string, name: string, input: Record<string, unknown>): void {
+    const toolCallId = ACP_NATIVE_TOOL_ID_PREFIX + id
     this.emitPart(turn, {
-      type: "tool-result",
+      type: "tool-call",
       toolCallId,
-      toolName,
-      result: { status: "asked", message: "Asked the user with OpenCode's question tool." },
-      isError: false,
-      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+      toolName: name,
+      input: JSON.stringify(input),
+      providerExecuted: true,
+      dynamic: true,
+      providerMetadata: ACP_TOOL_METADATA,
     })
   }
 
-  private finishUnconfirmedNativeTools(turn: ActiveTurn): void {
-    for (const [toolCallId, toolName] of turn.activeNativeTools) {
+  private finishNativeTool(turn: ActiveTurn, id: string, update: AcpSessionUpdate, isError: boolean, message?: string): void {
+    turn.activeNativeTools.delete(id)
+    turn.ignoredNativeToolIds.add(id)
+    const diffs = nativeToolDiffs(update)
+    const { name, input, usesDiff } = nativeToolDisplay(update, diffs[0])
+    const result = nativeToolOutput(message ? { ...update, content: undefined, rawOutput: message } : update, name, isError)
+    if (turn.toolDisplay === "reasoning") {
+      const args = JSON.stringify(input).slice(0, 400)
+      this.emitReasoning(turn, `\n[tool] ${update.title ?? update.name ?? name} ${args} (${isError ? "failed" : "completed"})${this.nativeToolDetails(update, result).slice(0, 601)}\n`)
+      return
+    }
+
+    this.closeOpenBlocks(turn)
+    this.callNativeTool(turn, id, name, input)
+    this.emitPart(turn, { type: "tool-result", toolCallId: ACP_NATIVE_TOOL_ID_PREFIX + id, toolName: name, result, isError, dynamic: true, providerMetadata: ACP_TOOL_METADATA })
+    // Each edit renderer accepts a single file.
+    const extraDiffs = usesDiff ? diffs.slice(1) : diffs
+    for (const diff of extraDiffs) {
+      const diffId = `acp_diff_${++turn.partSeq}_${id}`
+      this.callNativeTool(turn, diffId, "edit", nativeEditInput(diff))
       this.emitPart(turn, {
         type: "tool-result",
-        toolCallId,
-        toolName,
-        result: {
-          status: "unknown",
-          message: "ACP did not report a final status for this tool call.",
-        },
-        isError: true,
-        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+        toolCallId: ACP_NATIVE_TOOL_ID_PREFIX + diffId,
+        toolName: "edit",
+        result: diff.path,
+        isError: false,
+        dynamic: true,
+        providerMetadata: ACP_TOOL_METADATA,
       })
     }
-    turn.activeNativeTools.clear()
+
+    // OpenCode's generic block only renders a few scalar parameters.
+    if (name.startsWith("acp_") && (!message || isError)) {
+      const rawInput = update.rawInput ?? (usesDiff ? input : undefined)
+      const args = rawInput === undefined ? "" : `\n${JSON.stringify(rawInput, null, 2)}`
+      const details = this.nativeToolDetails(update, result)
+      this.emitReasoning(turn, `\n[tool] ${update.title ?? update.name ?? name} (${isError ? "failed" : "completed"})${args}${details}\n`)
+    }
+  }
+
+  private nativeToolDetails(update: AcpSessionUpdate, result: ReturnType<typeof nativeToolOutput>): string {
+    const output = typeof result === "string" ? result : result.value.map((item) => item.type === "text" ? item.text : `[${item.name ?? item.mime}]`).join("\n")
+    return output && output !== (update.title ?? "Completed") ? `\n${output}` : ""
+  }
+
+  /** Closes agy's ask_question call; the OpenCode question part shows the answer. */
+  private settleNativeToolForUserInput(turn: ActiveTurn, id: string): void {
+    const tool = turn.activeNativeTools.get(id)
+    if (tool) this.finishNativeTool(turn, id, tool, false, "Asked the user with OpenCode's question tool.")
+  }
+
+  private finishUnconfirmedNativeTools(turn: ActiveTurn): void {
+    for (const [id, tool] of turn.activeNativeTools) {
+      this.finishNativeTool(turn, id, tool, true, "ACP did not report a final status for this tool call.")
+    }
   }
 
   private finalizeTurnStop(s: BridgeSession, turn: ActiveTurn): void {
@@ -2311,8 +2280,8 @@ export class SessionBridgeManager {
     turn.pendingMcpCalls.clear()
     turn.dispatchedCallIds.clear()
 
-    this.closeOpenBlocks(turn)
     this.finishUnconfirmedNativeTools(turn)
+    this.closeOpenBlocks(turn)
 
     const stopReason = turn.promptResult?.stopReason
     const unified: LanguageModelV3FinishReason["unified"] =
@@ -2332,7 +2301,7 @@ export class SessionBridgeManager {
     if (s.activeTurn === turn) {
       s.activeTurn = undefined
     }
-    this.notifyChanged(s.sessionID)
+    if (!s.auxiliary) this.notifyChanged(s.sessionID)
   }
 
   private createImmediateTextStream(
@@ -2370,6 +2339,64 @@ export class SessionBridgeManager {
     })
   }
 
+  private async applyModelTarget(s: BridgeSession, proc: AcpProcess, acpSessionId: string, modelID: string, variant?: string): Promise<void> {
+    const target = resolveAcpModelTarget(this.catalog, modelID, variant)
+    if (s.lastModelId === target.acpModelId) return
+    try {
+      await proc.setModel(acpSessionId, target.acpModelId)
+    } catch {
+      await proc.setConfigOption(acpSessionId, "model", target.baseModelId).catch(() => {})
+      if (target.thoughtLevel) await proc.setConfigOption(acpSessionId, "thought_level", target.thoughtLevel).catch(() => {})
+    }
+    s.lastModelId = target.acpModelId
+  }
+
+  private async streamAuxiliaryRequest(sessionID: string, modelID: string, variant: string | undefined, options: LanguageModelV3CallOptions): Promise<ReadableStream<LanguageModelV3StreamPart>> {
+    // Background summaries can run alongside a primary turn with the same OpenCode session ID.
+    const s: BridgeSession = { sessionID, auxiliary: true, cwd: this.defaultCwd, mode: "default", codeModeEnabled: false, lastError: null, startGeneration: 0 }
+    options.abortSignal?.throwIfAborted()
+    const { proc, acpSessionId } = await this.ensureAcpSession(s)
+    const dispose = async () => {
+      if (!this.activeProcs.delete(proc)) return
+      this.intentionallyDisposed.add(proc)
+      await proc.dispose().catch(() => {})
+    }
+    try {
+      options.abortSignal?.throwIfAborted()
+      await this.applyModelTarget(s, proc, acpSessionId, modelID, variant)
+      if (this.disposed) throw new PluginDisposedError()
+      const prompt = buildTextOnlyHandoffPromptBlocks(options.prompt)
+      const turn: ActiveTurn = {
+        bufferedParts: [],
+        partSeq: 0,
+        activeNativeTools: new Map(),
+        ignoredNativeToolIds: new Set(),
+        toolDisplay: "reasoning",
+        pendingMcpCalls: new Map(),
+        dispatchedCallIds: new Set(),
+        promptSettled: false,
+      }
+      s.activeTurn = turn
+      return this.createBoundStream(s, turn, options.abortSignal, () => {
+        void proc.prompt(acpSessionId, prompt).then((result) => {
+          if (s.activeTurn !== turn) return
+          turn.promptResult = result
+          this.finalizeTurnStop(s, turn)
+        }).catch((error) => {
+          if (s.activeTurn !== turn) return
+          s.activeTurn = undefined
+          this.finishControllerWithError(turn, error instanceof Error ? error : new Error(String(error)))
+        }).finally(dispose)
+      }, async (reason) => {
+        await this.interruptTurn(s, reason)
+        await dispose()
+      })
+    } catch (error) {
+      await dispose()
+      throw error
+    }
+  }
+
   createLanguageModel(modelID: string): LanguageModelV3 {
     const bridge = this
     return {
@@ -2378,7 +2405,7 @@ export class SessionBridgeManager {
       modelId: modelID,
       supportedUrls: {},
       async doGenerate(options: LanguageModelV3CallOptions) {
-        const { stream } = await this.doStream(options)
+        const { stream } = await this.doStream({ ...options, headers: { "x-opencode-request-kind": "generate", ...options.headers } })
         const reader = stream.getReader()
         const texts: string[] = []
         const reasonings: string[] = []
@@ -2397,7 +2424,7 @@ export class SessionBridgeManager {
             throw value.error
           }
         }
-        const content: any[] = []
+        const content: LanguageModelV3Content[] = []
         if (reasonings.length > 0) content.push({ type: "reasoning", text: reasonings.join("") })
         if (texts.length > 0) content.push({ type: "text", text: texts.join("") })
         return {
@@ -2419,6 +2446,13 @@ export class SessionBridgeManager {
         const hdrs = options.headers ?? {}
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "__default__")
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
+        const requestKind = hdrs["x-opencode-request-kind"] ?? "primary"
+        if (requestKind !== "primary") {
+          await bridge.loadPersistedCooldown()
+          const cooldown = bridge.cooldownForModel(modelID)
+          if (cooldown) throw new Error(`Antigravity ACP cooldown active: ${cooldown.reason}`)
+          return { stream: await bridge.streamAuxiliaryRequest(sessionID, modelID, variant, options) }
+        }
         const s = bridge.getOrCreateSession(sessionID)
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
@@ -2625,25 +2659,7 @@ export class SessionBridgeManager {
         let { proc, acpSessionId, freshSession } = ensured
         let ensuredGeneration = s.startGeneration
 
-        // Apply model + thinking level target
-        const target = resolveAcpModelTarget(bridge.catalog, modelID, variant)
-        const applyModelTarget = async (): Promise<void> => {
-          if (s.lastModelId !== target.acpModelId) {
-            try {
-              await proc.setModel(acpSessionId, target.acpModelId)
-            } catch {
-              // Fallback to configOptions if combined ID isn't accepted on a model update
-              await proc.setConfigOption(acpSessionId, "model", target.baseModelId).catch(() => {})
-              if (target.thoughtLevel) {
-                await proc
-                  .setConfigOption(acpSessionId, "thought_level", target.thoughtLevel)
-                  .catch(() => {})
-              }
-            }
-            s.lastModelId = target.acpModelId
-          }
-        }
-        await applyModelTarget()
+        await bridge.applyModelTarget(s, proc, acpSessionId, modelID, variant)
 
         // A resetSession landing during setModel disposes `proc` and clears the
         // session: revalidate BEFORE installing s.activeTurn or calling
@@ -2662,7 +2678,7 @@ export class SessionBridgeManager {
           acpSessionId = retry.acpSessionId
           freshSession = freshSession || retry.freshSession
           ensuredGeneration = s.startGeneration
-          await applyModelTarget()
+          await bridge.applyModelTarget(s, proc, acpSessionId, modelID, variant)
           if (isStaleInstall()) {
             throw new StaleAcpStartError()
           }
@@ -2694,8 +2710,9 @@ export class SessionBridgeManager {
         const turn: ActiveTurn = {
           bufferedParts: [],
           partSeq: 0,
-           activeNativeTools: new Map(),
-          relayedUpdateIds: new Set(),
+          activeNativeTools: new Map(),
+          ignoredNativeToolIds: new Set(),
+          toolDisplay: "blocks",
           pendingMcpCalls: new Map(),
           dispatchedCallIds: new Set(),
           promptSettled: false,

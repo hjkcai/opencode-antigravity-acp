@@ -5,6 +5,7 @@ import type {
 import type { AcpContentBlock } from "./acp-client.js"
 
 export const ACP_PROVIDER_ID = "antigravity-acp"
+export const ACP_NATIVE_TOOL_ID_PREFIX = "acp_native_"
 
 export const UNSAFE_INTERNAL_SIGNATURE = /\bsession_move\b|tools\.opencode\./i
 
@@ -35,13 +36,13 @@ function stringifyCompact(value: unknown, maxLen = 2000): string {
 function summarizeToolResultValue(result: any): string {
   if (!result || typeof result !== "object") return stringifyCompact(result)
   if (result.type === "content" && Array.isArray(result.value)) {
-    return result.value
+    return truncateText(result.value
       .map((item: any) =>
         item?.type === "text"
           ? String(item.text ?? "")
           : `[file ${item?.mime ?? ""} ${item?.name ?? ""}]`,
       )
-      .join("\n")
+      .join("\n"), 6000)
   }
   if ("value" in result) return stringifyCompact(result.value, 6000)
   return stringifyCompact(result, 6000)
@@ -82,23 +83,26 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
       }
 
       if (msg.role === "assistant") {
+        const toolName = String(part.name ?? part.toolName ?? "")
         const isAcpHosted =
           (part.type === "tool-call" || part.type === "tool-result") &&
           part.providerExecuted === true &&
           (Boolean(part.providerMetadata?.[ACP_PROVIDER_ID]) ||
-            String(part.name ?? "").startsWith("acp_"))
+            part.providerOptions?.[ACP_PROVIDER_ID]?.acp === true ||
+            String(part.id ?? "").startsWith(ACP_NATIVE_TOOL_ID_PREFIX) ||
+            toolName.startsWith("acp_"))
 
         if (isAcpHosted) {
           changed = true
           if (part.type === "tool-call") {
             nextContent.push({
               type: "text",
-              text: `[Antigravity tool call \`${part.name}\`: ${stringifyCompact(part.input, 1200)}]`,
+              text: `[Antigravity tool call \`${toolName}\`: ${stringifyCompact(part.input, 1200)}]`,
             })
           } else {
             nextContent.push({
               type: "text",
-              text: `[Antigravity tool \`${part.name}\` result: ${summarizeToolResultValue(part.result)}]`,
+              text: `[Antigravity tool \`${toolName}\` result: ${summarizeToolResultValue(part.result)}]`,
             })
           }
           continue
