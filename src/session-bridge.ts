@@ -1,4 +1,4 @@
-import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3Content, LanguageModelV3FinishReason, LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/provider"
+import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3Content, LanguageModelV3FinishReason, LanguageModelV3StreamPart, LanguageModelV3Usage, SharedV3ProviderMetadata } from "@ai-sdk/provider"
 import type { Plugin } from "@opencode/plugin/effect"
 import { Effect } from "effect"
 import { randomUUID } from "node:crypto"
@@ -32,6 +32,8 @@ import {
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
 import { mergeToolUpdate, nativeEditInput, nativeToolDiffs, nativeToolDisplay, nativeToolOutput } from "./native-tool-display.js"
 import { readAcpUserInputs, STEER_BOUNDARY_SOURCE, type AcpUserInput } from "./steering.js"
+import { ACP_SUBAGENT_NOTICE_OPTION, isAcpSubagentSession, SubagentSessions } from "./subagent-sessions.js"
+import { isNativeSubagentParent, subagentLaunches } from "./subagent-transcript.js"
 import {
   elicitationToQuestions,
   parseQuestionToolAnswers,
@@ -147,6 +149,8 @@ interface ActiveTurn {
   partSeq: number
   readonly activeNativeTools: Map<string, AcpSessionUpdate>
   readonly ignoredNativeToolIds: Set<string>
+  subagentCards?: Set<Promise<void>>
+  subagentAbort?: AbortController
   readonly toolDisplay: "blocks" | "reasoning"
   readonly pendingMcpCalls: Map<string, PendingMcpCall>
   readonly dispatchedCallIds: Set<string>
@@ -174,6 +178,7 @@ interface BridgeSession {
   acpSessionId?: string
   proc?: AcpProcess
   lastModelId?: string
+  hostModelID?: string
   lastModeApplied?: AcpMode
   lastError: string | null
   lastTitleSent?: string
@@ -472,6 +477,7 @@ function acpToolsSignatureFor(s: BridgeSession): string {
 
 export class SessionBridgeManager {
   private readonly usageRecordings = new Map<string, UsageRecording>()
+  private readonly subagents: SubagentSessions
   readonly mcpRelay: McpRelayServer
   private sessions = new Map<string, BridgeSession>()
   private readonly inboxUsers = new Map<string, Map<string, InboxUser>>()
@@ -504,9 +510,11 @@ export class SessionBridgeManager {
       readonly discoverModels?: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
       /** Injectable proc factory for tests; defaults to real `AcpProcess`. */
       readonly createProc?: (options: AcpProcessOptions) => AcpProcess
+      readonly subagentBrain?: string
     },
   ) {
     this.onStateChanged = onStateChanged
+    this.subagents = new SubagentSessions(ctx, options?.subagentBrain)
     this.onCatalogChanged = options?.onCatalogChanged
     this.discoverModelsFn = options?.discoverModels ?? ((cwd) => discoverAcpModels(cwd))
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts))
@@ -816,6 +824,7 @@ export class SessionBridgeManager {
    * on the same proc (no extra spawn) with the correct tools.
    */
   async warmSession(sessionID?: string): Promise<SessionPublicState> {
+    if (sessionID && isAcpSubagentSession(sessionID)) return this.getState(sessionID)
     if (this.disposed) return this.getState(sessionID ?? "")
     try {
       await this.loadPersistedCooldown()
@@ -1067,6 +1076,7 @@ export class SessionBridgeManager {
   }
 
   async deleteSession(sessionID: string): Promise<void> {
+    this.subagents.stop(sessionID, true)
     this.inboxUsers.delete(sessionID)
     if (!this.sessions.has(sessionID)) return
     await this.resetSession(sessionID)
@@ -1163,6 +1173,7 @@ export class SessionBridgeManager {
   }
 
   async handleInterrupt(sessionID: string, reason = "Cancelled"): Promise<void> {
+    this.subagents.stop(sessionID)
     const s = this.sessions.get(sessionID)
     if (s) await this.interruptTurn(s, reason)
   }
@@ -1231,6 +1242,7 @@ export class SessionBridgeManager {
     const turn = s.activeTurn
     if (turn.interrupted) return
     turn.interrupted = true
+    turn.subagentAbort?.abort()
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
@@ -1277,6 +1289,7 @@ export class SessionBridgeManager {
     rawFinish: string,
     local = false,
   ): void {
+    turn.subagentAbort?.abort()
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
@@ -1340,6 +1353,7 @@ export class SessionBridgeManager {
 
   async disposeAll(): Promise<void> {
     this.disposed = true
+    this.subagents.dispose()
     // Let an in-flight spare warm settle, then dispose it so zero orphan procs leak.
     const warmLock = this.warmSpareLock
     if (warmLock) {
@@ -2243,6 +2257,7 @@ export class SessionBridgeManager {
   }
 
   private finishControllerWithError(turn: ActiveTurn, error: Error): void {
+    turn.subagentAbort?.abort()
     this.finishPendingNativeTools(turn)
     this.closeOpenBlocks(turn)
     const ctrl = this.detachController(turn)
@@ -2398,14 +2413,49 @@ export class SessionBridgeManager {
     const snapshot = mergeToolUpdate(previous, update)
     turn.activeNativeTools.set(id, snapshot)
     if (!NATIVE_TOOL_FINAL_STATUS.has(snapshot.status ?? "")) return
-    // 等待迟到的清单参数，期间宿主工具仍可执行。
-    if (snapshot.name !== "update_steps" || snapshot.status !== "completed" || nativeToolDisplay(snapshot).name === "todowrite") {
-      this.finishNativeTool(turn, id, snapshot, snapshot.status !== "completed")
-    }
+    // 清单和子代理的参数可能晚于完成状态，留到后续更新或回合结束时渲染。
+    const awaitingInput = snapshot.status === "completed" && (
+      (snapshot.name === "update_steps" && nativeToolDisplay(snapshot).name !== "todowrite") ||
+      (snapshot.name === "invoke_subagent" && snapshot.rawInput == null)
+    )
+    if (!awaitingInput && !this.linkSubagentCards(s, turn, id, snapshot)) this.finishNativeTool(turn, id, snapshot, snapshot.status !== "completed")
     if (turn.pendingMcpCalls.size > 0) this.tryFlushToolCalls(s, turn)
   }
 
-  private callNativeTool(turn: ActiveTurn, id: string, name: string, input: Record<string, unknown>): void {
+  private linkSubagentCards(s: BridgeSession, turn: ActiveTurn, id: string, update: AcpSessionUpdate): boolean {
+    const parentID = s.acpSessionId
+    const modelID = s.hostModelID
+    if (process.platform !== "linux" || s.auxiliary || turn.toolDisplay !== "blocks" || !modelID || !parentID || !isNativeSubagentParent(parentID)) return false
+    if (update.name !== "invoke_subagent" || update.status !== "completed") return false
+    const launches = subagentLaunches(update.rawInput)
+    if (!launches.length) return false
+
+    turn.activeNativeTools.delete(id)
+    turn.ignoredNativeToolIds.add(id)
+    const cards = turn.subagentCards ??= new Set()
+    const signal = (turn.subagentAbort ??= new AbortController()).signal
+    const task = Promise.all(launches.map(async (launch, index) => {
+      const session = await this.subagents.create(s.sessionID, { parentID, callID: id, launches, index }, modelID, signal)
+      return { agent: launch.agent, description: session?.description ?? launch.role, model: launch.model, prompt: launch.prompt, sessionID: session?.sessionID }
+    })).then(async (inputs) => {
+      if (s.activeTurn !== turn || turn.interrupted || turn.abortedOnApiError || this.disposed || signal.aborted) {
+        await Promise.all(inputs.map(({ sessionID }) => sessionID && this.subagents.discard(sessionID)))
+        return
+      }
+      this.closeOpenBlocks(turn)
+      const result = nativeToolOutput(update, "subagent", false)
+      for (const [index, input] of inputs.entries()) {
+        const callID = index ? `${id}_subagent_${index}` : id
+        const metadata = input.sessionID ? { [ACP_PROVIDER_ID]: { acp: true, sessionID: input.sessionID } } : ACP_TOOL_METADATA
+        this.callNativeTool(turn, callID, "subagent", input, metadata)
+        this.emitPart(turn, { type: "tool-result", toolCallId: ACP_NATIVE_TOOL_ID_PREFIX + callID, toolName: "subagent", result, dynamic: true, providerMetadata: metadata })
+      }
+    }).finally(() => cards.delete(task))
+    cards.add(task)
+    return true
+  }
+
+  private callNativeTool(turn: ActiveTurn, id: string, name: string, input: Record<string, unknown>, metadata: SharedV3ProviderMetadata = ACP_TOOL_METADATA): void {
     const toolCallId = ACP_NATIVE_TOOL_ID_PREFIX + id
     this.emitPart(turn, {
       type: "tool-call",
@@ -2414,7 +2464,7 @@ export class SessionBridgeManager {
       input: JSON.stringify(input),
       providerExecuted: true,
       dynamic: true,
-      providerMetadata: ACP_TOOL_METADATA,
+      providerMetadata: metadata,
     })
   }
 
@@ -2530,8 +2580,12 @@ export class SessionBridgeManager {
   }
 
   private async finishTurnWithUsage(s: BridgeSession, turn: ActiveTurn): Promise<void> {
+    const prompt = turn.promptRequest
+    const controller = turn.controller
+    const ownsStream = () => s.activeTurn === turn && turn.promptRequest === prompt && turn.controller === controller && !turn.interrupted
     if (turn.steerBoundary) await turn.steerBoundary
-    if (s.activeTurn !== turn || turn.interrupted || !turn.controller || turn.usageRecording) return
+    if (turn.subagentCards?.size) await Promise.all(turn.subagentCards)
+    if (!controller || !ownsStream() || turn.usageRecording) return
     const usage = buildUsage(turn.promptResult?.usage, s.lastContextUsed)
     const split = splitContextUsage(usage, s.lastContextUsed)
     const prior = turn.supersededUsage
@@ -2543,7 +2597,7 @@ export class SessionBridgeManager {
 
     const recording = { key: ACP_USAGE_RECORDING_PREFIX + randomUUID(), sessionID: s.sessionID, usage: earlier, started: false }
     const settled = this.recordAdditionalUsage(recording).then((recorded) => {
-      if (s.activeTurn !== turn || turn.interrupted || !turn.controller) return
+      if (!ownsStream()) return
       this.finalizeTurnStop(s, turn, recorded ? split?.context ?? usage : addUsage(prior, usage))
     })
     turn.usageRecording = { recording, settled }
@@ -2659,6 +2713,7 @@ export class SessionBridgeManager {
       turn.promptSettled = true
       const error = reason instanceof Error ? reason : new Error(String(reason))
       turn.promptError = error
+      turn.subagentAbort?.abort()
       if (API_ERROR_ABORT_PATTERN.test(error.message)) {
         turn.abortedOnApiError = true
         if (isGlobalBreakerError(error.message)) {
@@ -2820,6 +2875,10 @@ export class SessionBridgeManager {
         const hdrs = options.headers ?? {}
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "__default__")
         const requestKind = hdrs["x-opencode-request-kind"] ?? "primary"
+        if (isAcpSubagentSession(sessionID)) {
+          const stream = requestKind === "primary" ? bridge.subagents.stream(sessionID, options.abortSignal) : undefined
+          return { stream: stream ?? bridge.createImmediateTextStream("This session displays the Antigravity subagent transcript. Send follow-up instructions from the parent session.", "acp_subagent_readonly") }
+        }
         const usageKey = options.providerOptions?.[ACP_PROVIDER_ID]?.[ACP_USAGE_RECORDING_OPTION]
         if (typeof usageKey === "string") {
           const record = bridge.usageRecordings.get(usageKey)
@@ -2837,6 +2896,7 @@ export class SessionBridgeManager {
         }
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
         const { prompt, users, boundary } = readAcpUserInputs(options, ACP_PROVIDER_ID)
+        const subagentNotice = options.providerOptions?.[ACP_PROVIDER_ID]?.[ACP_SUBAGENT_NOTICE_OPTION] === true
         options = { ...options, prompt }
         if (requestKind !== "primary") {
           await bridge.loadPersistedCooldown()
@@ -2845,6 +2905,7 @@ export class SessionBridgeManager {
           return { stream: await bridge.streamAuxiliaryRequest(sessionID, modelID, variant, options) }
         }
         const s = bridge.getOrCreateSession(sessionID)
+        s.hostModelID = modelID
         await bridge.waitForInboxDeliveries(sessionID, users)
         const existingTurn = s.activeTurn
         const inbox = bridge.inboxUsers.get(sessionID)
@@ -2864,7 +2925,7 @@ export class SessionBridgeManager {
           const steerProc = sameModel && !s.proc?.isClosed ? s.proc : undefined
           const steerSession = s.acpSessionId
           const canSteer = steerProc && steerSession && steers.length > 0 && !existingTurn.promptError
-          if (matchedResults.size > 0 || (existingTurn.parkedForSteer && (canSteer || (boundary && sameModel)))) {
+          if (matchedResults.size > 0 || (existingTurn.parkedForSteer && (canSteer || ((boundary || subagentNotice) && sameModel)))) {
             const stream = bridge.createBoundStream(s, existingTurn, options.abortSignal, (controller) => {
               existingTurn.parkedForSteer = false
               while (existingTurn.bufferedParts.length > 0) {
@@ -2922,6 +2983,7 @@ export class SessionBridgeManager {
             return { stream }
           }
 
+          if (subagentNotice) return { stream: bridge.createImmediateTextStream("", "acp_subagent_notice") }
           // Mismatched turn (user interrupted & sent new prompt): tear down stale activeTurn
           await bridge.handleInterrupt(sessionID, "Superseded by new prompt")
         } else if (existingTurn) {
@@ -2931,6 +2993,7 @@ export class SessionBridgeManager {
         if (boundary && !users.some(({ id }) => inbox?.has(id))) {
           return { stream: bridge.createImmediateTextStream("", "steer_boundary") }
         }
+        if (subagentNotice) return { stream: bridge.createImmediateTextStream("", "acp_subagent_notice") }
 
         if (isSyntheticRestartAfterError(options.prompt)) {
           return {

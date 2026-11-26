@@ -9,6 +9,7 @@ import {
 import { AcpRpc } from "./rpc.js"
 import { SessionBridgeManager } from "./session-bridge.js"
 import { createAcpUserIdTag, markAcpSteerBoundary, STEER_BOUNDARY_SOURCE } from "./steering.js"
+import { ACP_SUBAGENT_NOTICE_OPTION, isAcpSubagentNotice, isAcpSubagentSession } from "./subagent-sessions.js"
 
 function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
   return models.map((m) => ({
@@ -117,8 +118,19 @@ export default Plugin.define({
       // opt-out (schemas are never injected either way).
       yield* ctx.session.hook("context", (input) =>
         Effect.sync(() => {
+          if (isAcpSubagentSession(input.sessionID)) {
+            input.system = []
+            input.tools = {}
+            return
+          }
           const lastAssistant = input.messages.findLastIndex((message) => message.role === "assistant")
+          const pending = input.messages.slice(lastAssistant + 1).filter((message) => message.role === "user" && message.metadata?.source !== STEER_BOUNDARY_SOURCE)
+          // OpenCode 会投递子会话完成通知。agy 已管理实际子代理，不用这条通知发起新请求。
+          if (input.model.providerID === ACP_PROVIDER_ID && pending.length && pending.every((message) => isAcpSubagentNotice(message.metadata))) {
+            input.options[ACP_SUBAGENT_NOTICE_OPTION] = true
+          }
           input.messages = input.messages.filter((message, index) => {
+            if (isAcpSubagentNotice(message.metadata)) return false
             if (message.metadata?.source !== STEER_BOUNDARY_SOURCE) return true
             if (index > lastAssistant && input.model.providerID === ACP_PROVIDER_ID) markAcpSteerBoundary(input.options)
             return false
@@ -162,7 +174,7 @@ export default Plugin.define({
             input.messages = []
             return
           }
-          input.messages = input.messages.filter((message) => message.metadata?.source !== STEER_BOUNDARY_SOURCE)
+          input.messages = input.messages.filter((message) => message.metadata?.source !== STEER_BOUNDARY_SOURCE && !isAcpSubagentNotice(message.metadata))
           if (input.model.providerID === ACP_PROVIDER_ID) sanitizeForAcpModel(input.messages)
           else sanitizeForNonAcpModel(input.messages)
         }))
@@ -185,7 +197,12 @@ export default Plugin.define({
       yield* ctx.session.hook(
         "title",
         (input) =>
-          Effect.sync(() => {
+          Effect.gen(function* () {
+            if (isAcpSubagentSession(input.sessionID)) {
+              const session = yield* ctx.session.get({ sessionID: input.sessionID }).pipe(Effect.catch(() => Effect.succeed(undefined)))
+              input.result = session?.title
+              return
+            }
             input.messages = input.messages.filter((message) => message.metadata?.source !== STEER_BOUNDARY_SOURCE)
             if (input.model.providerID !== ACP_PROVIDER_ID) {
               sanitizeForNonAcpModel(input.messages)

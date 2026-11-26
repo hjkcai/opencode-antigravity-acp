@@ -1,0 +1,159 @@
+import { expect, test } from "bun:test"
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import { subagentLaunches, subagentTranscriptStream } from "../src/subagent-transcript.js"
+
+const PARENT = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+const CHILD = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+const SIBLING = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+const MAIL = "dddddddd-dddd-dddd-dddd-dddddddddddd.json"
+const FINISHED_MAIL = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee.json"
+const LAUNCH = { Role: "Read the fixture", Prompt: "Check the answer", TypeName: "research", Model: "flash" }
+
+test.skipIf(process.platform !== "linux")("follows only the matching child and streams tools before their results", async () => {
+  const brain = await mkdtemp(join(tmpdir(), "agy-subagent-transcript-"))
+  const controller = new AbortController()
+  const launches = subagentLaunches({ Subagents: [LAUNCH, { ...LAUNCH, Role: "Another task" }] })
+  const source = { parentID: PARENT, callID: "call_matching", launches, index: 0 }
+  const log = (sessionID: string) => join(brain, sessionID, ".system_generated", "logs", "transcript.jsonl")
+  const childStep = { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", thinking: "I can use the fixture.", tool_calls: [{ name: "run_command", args: { CommandLine: '"sleep 1"' } }] }
+  const runningStep = { step_index: 2, type: "GENERIC", status: "RUNNING", content: "Task is running." }
+  try {
+    for (const [id, callID] of [[SIBLING, "call_other"], [CHILD, source.callID]]) {
+      await writeJson(join(brain, PARENT, ".system_generated", "subagents", `${id}.json`), {
+        conversationId: id,
+        subagentDescriptor: { role: LAUNCH.Role, typeName: LAUNCH.TypeName },
+      })
+      await writeJson(join(brain, id, ".system_generated", "messages", MAIL), {
+        sender: PARENT, recipient: id, content: LAUNCH.Prompt,
+        sourceMetadata: { tool: { conversationId: PARENT, toolCall: { name: "invoke_subagent", id: callID } } },
+      })
+    }
+    await writeSteps(log(SIBLING), [{ step_index: 0, type: "PLANNER_RESPONSE", status: "DONE", content: "Wrong child" }])
+    const reader = subagentTranscriptStream(brain, source, controller.signal).getReader()
+    expect((await reader.read()).value?.type).toBe("stream-start")
+    const firstPart = reader.read()
+    await mkdir(dirname(log(CHILD)), { recursive: true })
+    await writeFile(log(CHILD), `invalid row\n${JSON.stringify(childStep)}\n${JSON.stringify(runningStep)}\n{"step_index":3`)
+    const observed = []
+    let part = await firstPart
+    while (true) {
+      if (part.done) throw new Error("Transcript stopped before the tool call")
+      observed.push(part.value)
+      if (part.value.type === "tool-call") {
+        expect(part.value).toMatchObject({ toolName: "shell", providerExecuted: true, input: '{"command":"sleep 1"}' })
+        break
+      }
+      part = await reader.read()
+    }
+
+    await writeJson(join(brain, CHILD, ".system_generated", "messages", FINISHED_MAIL), {
+      sender: `${CHILD}/task-2`, recipient: CHILD,
+      content: `Task id "${CHILD}/task-2" finished with result:\nCommand exited with code 0.`,
+      sourceMetadata: { tool: { conversationId: CHILD, stepIndex: 2, toolCall: { name: "run_command" } } },
+    })
+    await writeSteps(log(CHILD), [childStep, runningStep,
+      { step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", content: "Correct result" },
+      { step_index: 4, type: "SYSTEM_MESSAGE", status: "DONE", content: `[Message] sender=${CHILD}/task-2 finished` },
+    ])
+    while (true) {
+      const part = await reader.read()
+      if (part.done) break
+      observed.push(part.value)
+    }
+    expect(observed.filter((part) => part.type === "tool-call")).toHaveLength(1)
+    expect(observed.filter((part) => part.type === "tool-result")).toEqual([
+      expect.objectContaining({ toolName: "shell", isError: false, result: { type: "content", value: [{ type: "text", text: expect.stringContaining("Command exited with code 0.") }] } }),
+    ])
+    expect(observed.filter((part) => part.type === "text-delta").map((part) => part.delta)).toEqual(["Correct result"])
+    expect(observed.at(-1)).toMatchObject({ type: "finish", usage: { inputTokens: { total: 0 }, outputTokens: { total: 0 } } })
+  } finally {
+    controller.abort()
+    await rm(brain, { recursive: true })
+  }
+}, 8_000)
+
+test("ambiguous launches leave a diagnostic instead of reading another child's transcript", async () => {
+  const brain = await mkdtemp(join(tmpdir(), "agy-subagent-ambiguous-"))
+  try {
+    const launches = subagentLaunches({ Subagents: [LAUNCH, { ...LAUNCH, TypeName: undefined }] })
+    const source = { parentID: PARENT, callID: "call_ambiguous", launches, index: 0 }
+    const parts = await Array.fromAsync(subagentTranscriptStream(brain, source, new AbortController().signal))
+    expect(parts.filter((part) => part.type === "text-delta").map((part) => part.delta)).toEqual([
+      "Antigravity did not expose a matching local transcript for this subagent.",
+    ])
+  } finally {
+    await rm(brain, { recursive: true })
+  }
+})
+
+test.skipIf(process.platform !== "linux")("does not follow a symlink in a transcript path", async () => {
+  const brain = await mkdtemp(join(tmpdir(), "agy-subagent-symlink-"))
+  const controller = new AbortController()
+  const callID = "call_matching"
+  try {
+    await writeJson(join(brain, PARENT, ".system_generated", "subagents", `${CHILD}.json`), {
+      conversationId: CHILD,
+      subagentDescriptor: { role: LAUNCH.Role, typeName: LAUNCH.TypeName },
+    })
+    const childData = join(brain, CHILD, ".system_generated")
+    await writeJson(join(childData, "messages", MAIL), {
+      sender: PARENT, recipient: CHILD, content: LAUNCH.Prompt,
+      sourceMetadata: { tool: { conversationId: PARENT, toolCall: { name: "invoke_subagent", id: callID } } },
+    })
+    const unrelated = join(brain, SIBLING, "logs")
+    await writeSteps(join(unrelated, "transcript.jsonl"), [{ step_index: 0, type: "PLANNER_RESPONSE", status: "DONE", content: "Unrelated transcript" }])
+    await symlink(unrelated, join(childData, "logs"))
+
+    const parts = Array.fromAsync(subagentTranscriptStream(brain, { parentID: PARENT, callID, launches: subagentLaunches(LAUNCH), index: 0 }, controller.signal))
+    const stop = setTimeout(() => controller.abort(), 700)
+    try {
+      expect((await parts).filter((part) => part.type === "text-delta").map((part) => part.delta)).toEqual(["Stopped following the local Antigravity transcript."])
+    } finally {
+      clearTimeout(stop)
+    }
+  } finally {
+    controller.abort()
+    await rm(brain, { recursive: true })
+  }
+})
+
+test.skipIf(process.platform !== "linux")("closes pending tools and retains an ACP error diagnostic", async () => {
+  const brain = await mkdtemp(join(tmpdir(), "agy-subagent-error-"))
+  const callID = "call_error"
+  try {
+    await writeJson(join(brain, PARENT, ".system_generated", "subagents", `${CHILD}.json`), {
+      conversationId: CHILD,
+      subagentDescriptor: { role: LAUNCH.Role, typeName: LAUNCH.TypeName },
+    })
+    const childData = join(brain, CHILD, ".system_generated")
+    await writeJson(join(childData, "messages", MAIL), {
+      sender: PARENT, recipient: CHILD, content: LAUNCH.Prompt,
+      sourceMetadata: { tool: { conversationId: PARENT, toolCall: { name: "invoke_subagent", id: callID } } },
+    })
+    await writeSteps(join(childData, "logs", "transcript.jsonl"), [
+      { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "run_command", args: { CommandLine: '"sleep 1"' } }] },
+      { step_index: 2, type: "GENERIC", status: "RUNNING" },
+      { step_index: 3, type: "ERROR_MESSAGE", status: "ERROR", error: "Fixture upstream error" },
+    ])
+    const parts = await Array.fromAsync(subagentTranscriptStream(brain, { parentID: PARENT, callID, launches: subagentLaunches(LAUNCH), index: 0 }, new AbortController().signal))
+    expect(parts.filter((part) => part.type === "text-delta").map((part) => part.delta)).toEqual(["Fixture upstream error"])
+    expect(parts.filter((part) => part.type === "tool-result")).toEqual([
+      expect.objectContaining({ toolName: "shell", isError: true, result: "Antigravity did not record a final result for this tool call." }),
+    ])
+    expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "acp_subagent_error" } })
+  } finally {
+    await rm(brain, { recursive: true })
+  }
+})
+
+async function writeJson(path: string, value: unknown): Promise<void> {
+  await mkdir(dirname(path), { recursive: true })
+  await writeFile(path, JSON.stringify(value))
+}
+
+async function writeSteps(path: string, steps: readonly unknown[]): Promise<void> {
+  await mkdir(dirname(path), { recursive: true })
+  await writeFile(path, steps.map((step) => JSON.stringify(step) + "\n").join(""))
+}

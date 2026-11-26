@@ -36,6 +36,7 @@ import {
 import { McpRelayServer } from "../src/mcp-relay.js"
 import { elicitationToQuestions, parseQuestionToolAnswers } from "../src/question-bridge.js"
 import { createAcpUserIdTag, markAcpSteerBoundary } from "../src/steering.js"
+import { ACP_SUBAGENT_NOTICE_OPTION } from "../src/subagent-sessions.js"
 import {
   SessionBridgeManager,
   quotaBucketForModel,
@@ -111,6 +112,65 @@ function captureAdditionalUsage(ctx: ReturnType<typeof makeMockCtx>, bridge: Ses
 }
 
 describe("OpenCode Steer", () => {
+  test.skipIf(process.platform !== "linux")("does not let a delayed child card close the stream after Steer takes over", async () => {
+    const original = Promise.withResolvers<AcpPromptResult>()
+    const steered = Promise.withResolvers<AcpPromptResult>()
+    const boundary = Promise.withResolvers<void>()
+    const childCreation = Promise.withResolvers<void>()
+    const ctx = makeMockCtx()
+    ctx.session.synthetic = () => Effect.promise(() => boundary.promise)
+    ctx.session.create = () => Effect.promise(() => childCreation.promise)
+    let childPrompted = false
+    ctx.session.prompt = () => Effect.sync(() => { childPrompted = true })
+    let requests = 0
+    const acpID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    let update: (id: string, update: AcpSessionUpdate) => void = () => {}
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      createProc: ({ onUpdate }) => {
+        if (onUpdate) update = onUpdate
+        return {
+          isClosed: false,
+          initialize: async () => ({}), authenticate: async () => ({}),
+          newSession: async () => ({ sessionId: acpID }),
+          setModel: async () => {}, setMode: async () => {},
+          dispose: async () => {},
+          prompt: () => ++requests === 1 ? original.promise : steered.promise,
+        } as AcpProcess
+      },
+    })
+    const sid = "ses-child-steer"
+    const headers = { "x-opencode-session-id": sid }
+    const user = (text: string) => ({ role: "user" as const, content: [{ type: "text" as const, text }] })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    try {
+      const first = await lm.doStream(withUserIds(headers, [user("start")], ["original"]))
+      update(acpID, { sessionUpdate: "tool_call", toolCallId: "call_child", name: "invoke_subagent", status: "completed", rawInput: { Role: "Check", Prompt: "Read the fixture", TypeName: "research" } })
+      bridge.trackInboxUser(sid, "steer", "steer")
+      original.resolve({ stopReason: "end_turn" })
+      await Promise.resolve()
+      boundary.resolve()
+      expect((await readAllParts(first.stream)).at(-1)?.finishReason.raw).toBe("steer")
+      bridge.settleInboxUser(sid, "steer", true)
+      const next = await lm.doStream(withUserIds(headers, [user("start"), user("keep going")], ["original", "steer"]))
+      const result = readAllParts(next.stream)
+      childCreation.resolve()
+      await waitFor(() => childPrompted)
+      expect(bridge.getState(sid).busy).toBe(true)
+      update(acpID, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Continued after creating the child" } })
+      steered.resolve({ stopReason: "end_turn" })
+      const parts = await result
+      expect(parts.some((part) => part.type === "text-delta" && part.delta === "Continued after creating the child")).toBe(true)
+      expect(parts.filter((part) => part.type === "tool-call")).toHaveLength(1)
+      expect(requests).toBe(2)
+    } finally {
+      boundary.resolve()
+      childCreation.resolve()
+      original.resolve({})
+      steered.resolve({})
+      await bridge.disposeAll()
+    }
+  })
+
   test("rebinds a running ACP shell, batches delivered user messages and retains both usages", async () => {
     const original = Promise.withResolvers<AcpPromptResult>()
     const steered = Promise.withResolvers<AcpPromptResult>()
@@ -312,6 +372,67 @@ describe("McpRelayServer", () => {
 })
 
 describe("SessionBridgeManager native ACP tool results", () => {
+  test.skipIf(process.platform !== "linux")("links distinct child sessions and keeps their notices out of ACP", async () => {
+    const parent = "ses-subagent-parent"
+    const acpParent = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    const paths = fs.mkdtempSync(path.join(os.tmpdir(), "agy-child-bridge-"))
+    const opened: { id: string; parentID: string; title: string }[] = []
+    const childPrompts: { sessionID: string; text: string }[] = []
+    const ctx = makeMockCtx()
+    ctx.session.create = (input: typeof opened[number]) => Effect.sync(() => { opened.push(input) })
+    ctx.session.prompt = (input: typeof childPrompts[number]) => Effect.sync(() => { childPrompts.push(input) })
+    let promptCount = 0
+    const bridge = new SessionBridgeManager(ctx, paths, undefined, {
+      subagentBrain: paths,
+      createProc: ({ onUpdate }) => ({
+        isClosed: false,
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: acpParent }),
+        setModel: async () => {},
+        setMode: async () => {},
+        closeSession: async () => {},
+        dispose: async () => {},
+        prompt: async () => {
+          promptCount++
+          onUpdate?.(acpParent, { sessionUpdate: "tool_call", toolCallId: "call_children", name: "invoke_subagent", status: "in_progress" })
+          onUpdate?.(acpParent, { sessionUpdate: "tool_call_update", toolCallId: "call_children", status: "completed" })
+          onUpdate?.(acpParent, { sessionUpdate: "tool_call_update", toolCallId: "call_children", rawInput: { Subagents: [
+            { Role: "Review", Prompt: "Look at A", TypeName: "research", Model: "flash" },
+            { Role: "Review", Prompt: "Look at B", TypeName: "research", Model: "flash" },
+          ] } })
+          return { stopReason: "end_turn" }
+        },
+      } as AcpProcess),
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    try {
+      const parentRequest = { prompt: [{ role: "user" as const, content: [{ type: "text" as const, text: "Delegate two checks" }] }], headers: { "x-opencode-session-id": parent } }
+      const parts = await readAllParts((await lm.doStream(parentRequest)).stream)
+      expect(opened.map((session) => session.parentID)).toEqual([parent, parent])
+      expect(new Set(opened.map((session) => session.title)).size).toBe(2)
+      expect(childPrompts).toEqual(opened.map((session, index) => ({ sessionID: session.id, text: `Look at ${index ? "B" : "A"}` })))
+      expect(parts.filter((part) => part.type === "tool-call").map((part) => [part.toolName, part.providerExecuted, JSON.parse(part.input)])).toEqual(
+        opened.map((session, index) => ["subagent", true, { agent: "research", description: session.title, model: "flash", prompt: childPrompts[index].text, sessionID: session.id }]),
+      )
+
+      await bridge.handleInterrupt(parent)
+      const child = (await lm.doStream({ prompt: [], headers: { "x-opencode-session-id": opened[0].id } })).stream
+      const reader = child.getReader()
+      expect((await reader.read()).value?.type).toBe("stream-start")
+      const notice = await readAllParts((await lm.doStream({ ...parentRequest, providerOptions: { "antigravity-acp": { [ACP_SUBAGENT_NOTICE_OPTION]: true } } })).stream)
+      expect(notice.at(-1)?.finishReason.raw).toBe("acp_subagent_notice")
+      await bridge.deleteSession(parent)
+      expect((await reader.read()).value?.type).toBe("text-start")
+      expect((await reader.read()).value).toMatchObject({ type: "text-delta", delta: "Stopped following the local Antigravity transcript." })
+      await reader.cancel()
+      expect(promptCount).toBe(1)
+    } finally {
+      await bridge.disposeAll()
+      fs.rmSync(paths, { recursive: true })
+    }
+  })
+
   async function streamToolUpdates(updates: readonly AcpSessionUpdate[], requestKind = "primary") {
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
       createProc: ({ onUpdate }) => ({
