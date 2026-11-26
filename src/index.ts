@@ -9,7 +9,7 @@ import {
 import { AcpRpc } from "./rpc.js"
 import { SessionBridgeManager } from "./session-bridge.js"
 import { createAcpUserIdTag, markAcpSteerBoundary, STEER_BOUNDARY_SOURCE } from "./steering.js"
-import { ACP_SUBAGENT_NOTICE_OPTION, isAcpSubagentNotice, isAcpSubagentSession } from "./subagent-sessions.js"
+import { ACP_SUBAGENT_NOTICE_OPTION, ACP_SUBAGENT_RUN_OPTION, isAcpSubagentNotice, isAcpSubagentSession, subagentRunID } from "./subagent-sessions.js"
 
 function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
   return models.map((m) => ({
@@ -121,6 +121,8 @@ export default Plugin.define({
           if (isAcpSubagentSession(input.sessionID)) {
             input.system = []
             input.tools = {}
+            const runID = subagentRunID(input.messages.findLast((message) => message.role === "user")?.metadata)
+            if (runID) input.options[ACP_SUBAGENT_RUN_OPTION] = runID
             return
           }
           const lastAssistant = input.messages.findLastIndex((message) => message.role === "assistant")

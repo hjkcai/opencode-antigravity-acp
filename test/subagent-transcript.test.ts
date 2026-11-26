@@ -56,6 +56,8 @@ test.skipIf(process.platform !== "linux")("follows only the matching child and s
     await writeSteps(log(CHILD), [childStep, runningStep,
       { step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", content: "Correct result" },
       { step_index: 4, type: "SYSTEM_MESSAGE", status: "DONE", content: `[Message] sender=${CHILD}/task-2 finished` },
+      { step_index: 5, type: "SYSTEM_MESSAGE", status: "DONE", content: `[Message] sender=${PARENT} priority=MESSAGE_PRIORITY_HIGH content=A later task` },
+      { step_index: 6, type: "PLANNER_RESPONSE", status: "DONE", content: "A later reply" },
     ])
     while (true) {
       const part = await reader.read()
