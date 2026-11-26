@@ -32,8 +32,8 @@ import {
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
 import { mergeToolUpdate, nativeEditInput, nativeToolDiffs, nativeToolDisplay, nativeToolOutput } from "./native-tool-display.js"
 import { readAcpUserInputs, STEER_BOUNDARY_SOURCE, type AcpUserInput } from "./steering.js"
-import { ACP_SUBAGENT_NOTICE_OPTION, isAcpSubagentSession, SubagentSessions } from "./subagent-sessions.js"
-import { isNativeSubagentParent, subagentLaunches } from "./subagent-transcript.js"
+import { ACP_SUBAGENT_NOTICE_OPTION, ACP_SUBAGENT_RUN_OPTION, isAcpSubagentSession, SubagentSessions } from "./subagent-sessions.js"
+import { isNativeSubagentParent, subagentLaunches, subagentMessage } from "./subagent-transcript.js"
 import {
   elicitationToQuestions,
   parseQuestionToolAnswers,
@@ -1011,6 +1011,7 @@ export class SessionBridgeManager {
   }
 
   async resetSession(sessionID: string): Promise<SessionPublicState> {
+    const stoppingSubagents = this.subagents.stop(sessionID, true)
     const s = this.sessions.get(sessionID)
     if (s) {
       // Publish a completion barrier BEFORE doing anything async: joiners in
@@ -1066,17 +1067,19 @@ export class SessionBridgeManager {
         s.lastContextUsed = undefined
         this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
+        await stoppingSubagents
       } finally {
         if (s.resetLock === resetGate) s.resetLock = undefined
         releaseReset()
       }
     }
+    await stoppingSubagents
     this.notifyChanged(sessionID)
     return this.getState(sessionID)
   }
 
   async deleteSession(sessionID: string): Promise<void> {
-    this.subagents.stop(sessionID, true)
+    await this.subagents.stop(sessionID, true)
     this.inboxUsers.delete(sessionID)
     if (!this.sessions.has(sessionID)) return
     await this.resetSession(sessionID)
@@ -1173,7 +1176,7 @@ export class SessionBridgeManager {
   }
 
   async handleInterrupt(sessionID: string, reason = "Cancelled"): Promise<void> {
-    this.subagents.stop(sessionID)
+    await this.subagents.stop(sessionID, true)
     const s = this.sessions.get(sessionID)
     if (s) await this.interruptTurn(s, reason)
   }
@@ -1353,7 +1356,7 @@ export class SessionBridgeManager {
 
   async disposeAll(): Promise<void> {
     this.disposed = true
-    this.subagents.dispose()
+    await this.subagents.dispose()
     // Let an in-flight spare warm settle, then dispose it so zero orphan procs leak.
     const warmLock = this.warmSpareLock
     if (warmLock) {
@@ -2416,7 +2419,7 @@ export class SessionBridgeManager {
     // 清单和子代理的参数可能晚于完成状态，留到后续更新或回合结束时渲染。
     const awaitingInput = snapshot.status === "completed" && (
       (snapshot.name === "update_steps" && nativeToolDisplay(snapshot).name !== "todowrite") ||
-      (snapshot.name === "invoke_subagent" && snapshot.rawInput == null)
+      (["invoke_subagent", "send_message"].includes(snapshot.name ?? "") && snapshot.rawInput == null)
     )
     if (!awaitingInput && !this.linkSubagentCards(s, turn, id, snapshot)) this.finishNativeTool(turn, id, snapshot, snapshot.status !== "completed")
     if (turn.pendingMcpCalls.size > 0) this.tryFlushToolCalls(s, turn)
@@ -2426,25 +2429,32 @@ export class SessionBridgeManager {
     const parentID = s.acpSessionId
     const modelID = s.hostModelID
     if (process.platform !== "linux" || s.auxiliary || turn.toolDisplay !== "blocks" || !modelID || !parentID || !isNativeSubagentParent(parentID)) return false
-    if (update.name !== "invoke_subagent" || update.status !== "completed") return false
+    if (update.status !== "completed") return false
+    if (update.name !== "invoke_subagent" && (update.name !== "send_message" || !subagentMessage(update.rawInput))) return false
     const launches = subagentLaunches(update.rawInput)
-    if (!launches.length) return false
+    if (update.name === "invoke_subagent" && !launches.length) return false
 
     turn.activeNativeTools.delete(id)
     turn.ignoredNativeToolIds.add(id)
     const cards = turn.subagentCards ??= new Set()
     const signal = (turn.subagentAbort ??= new AbortController()).signal
-    const task = Promise.all(launches.map(async (launch, index) => {
-      const session = await this.subagents.create(s.sessionID, { parentID, callID: id, launches, index }, modelID, signal)
-      return { agent: launch.agent, description: session?.description ?? launch.role, model: launch.model, prompt: launch.prompt, sessionID: session?.sessionID }
-    })).then(async (inputs) => {
+    const sessions = update.name === "send_message"
+      ? this.subagents.send(s.sessionID, parentID, id, update.rawInput, modelID, signal).then((card) => card ? [card] : [])
+      : Promise.all(launches.map((_, index) => this.subagents.create(s.sessionID, { parentID, callID: id, launches, index }, modelID, signal)))
+    const task = sessions.then(async (cards) => {
       if (s.activeTurn !== turn || turn.interrupted || turn.abortedOnApiError || this.disposed || signal.aborted) {
-        await Promise.all(inputs.map(({ sessionID }) => sessionID && this.subagents.discard(sessionID)))
+        await Promise.all(cards.map((card) => card?.created && this.subagents.discard(card.sessionID)))
+        return
+      }
+      if (update.name === "send_message" && !cards.length) {
+        this.finishNativeTool(turn, id, update, false)
         return
       }
       this.closeOpenBlocks(turn)
       const result = nativeToolOutput(update, "subagent", false)
-      for (const [index, input] of inputs.entries()) {
+      for (const [index, card] of cards.entries()) {
+        const launch = launches[index]
+        const input = { agent: card?.agent ?? launch?.agent, description: card?.description ?? launch?.role, model: card?.model ?? launch?.model, prompt: card?.prompt ?? launch?.prompt, sessionID: card?.sessionID }
         const callID = index ? `${id}_subagent_${index}` : id
         const metadata = input.sessionID ? { [ACP_PROVIDER_ID]: { acp: true, sessionID: input.sessionID } } : ACP_TOOL_METADATA
         this.callNativeTool(turn, callID, "subagent", input, metadata)
@@ -2876,7 +2886,8 @@ export class SessionBridgeManager {
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "__default__")
         const requestKind = hdrs["x-opencode-request-kind"] ?? "primary"
         if (isAcpSubagentSession(sessionID)) {
-          const stream = requestKind === "primary" ? bridge.subagents.stream(sessionID, options.abortSignal) : undefined
+          const runID = options.providerOptions?.[ACP_PROVIDER_ID]?.[ACP_SUBAGENT_RUN_OPTION]
+          const stream = requestKind === "primary" ? await bridge.subagents.restoreStream(sessionID, typeof runID === "string" ? runID : undefined, options.abortSignal) : undefined
           return { stream: stream ?? bridge.createImmediateTextStream("This session displays the Antigravity subagent transcript. Send follow-up instructions from the parent session.", "acp_subagent_readonly") }
         }
         const usageKey = options.providerOptions?.[ACP_PROVIDER_ID]?.[ACP_USAGE_RECORDING_OPTION]

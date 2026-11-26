@@ -20,6 +20,7 @@ import {
 } from "../src/acp-client.js"
 import {
   ACP_NATIVE_TOOL_ID_PREFIX,
+  ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
   TEXT_ONLY_HANDOFF_HEADER,
   UNSAFE_INTERNAL_SIGNATURE,
@@ -36,7 +37,7 @@ import {
 import { McpRelayServer } from "../src/mcp-relay.js"
 import { elicitationToQuestions, parseQuestionToolAnswers } from "../src/question-bridge.js"
 import { createAcpUserIdTag, markAcpSteerBoundary } from "../src/steering.js"
-import { ACP_SUBAGENT_NOTICE_OPTION } from "../src/subagent-sessions.js"
+import { ACP_SUBAGENT_NOTICE_OPTION, ACP_SUBAGENT_RUN_OPTION, SubagentSessions } from "../src/subagent-sessions.js"
 import {
   SessionBridgeManager,
   quotaBucketForModel,
@@ -54,6 +55,7 @@ function makeMockCtx(initialStorage?: Record<string, unknown>) {
     },
     session: {
       get: () => Effect.succeed({ location: { directory: "/tmp/acp-test-dir" } }),
+      context: () => Effect.succeed([]),
       synthetic: () => Effect.void,
       update: () => Effect.void,
     },
@@ -372,6 +374,205 @@ describe("McpRelayServer", () => {
 })
 
 describe("SessionBridgeManager native ACP tool results", () => {
+  test.skipIf(process.platform !== "linux")("rejects ambiguous mirrors and coordinates concurrent first-time message recovery", async () => {
+    const brain = fs.mkdtempSync(path.join(os.tmpdir(), "agy-message-ownership-"))
+    const acpParent = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    const children = ["bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "cccccccc-cccc-cccc-cccc-cccccccccccc"]
+    const launch = { Role: "Same reviewer", TypeName: "research", Prompt: "Same request" }
+    const launches = [{ role: launch.Role, agent: launch.TypeName, prompt: launch.Prompt }, { role: launch.Role, agent: launch.TypeName, prompt: launch.Prompt }]
+    const opened: Array<{ id: string; parentID: string; title: string; metadata?: Record<string, unknown> }> = []
+    const prompts: Array<{ sessionID: string; text: string; metadata: Record<string, unknown> }> = []
+    const ctx = makeMockCtx()
+    ctx.session.create = (input: typeof opened[number]) => Effect.sync(() => { opened.push(input) })
+    ctx.session.get = ({ sessionID }: { sessionID: string }) => Effect.sync(() => {
+      const session = opened.find((entry) => entry.id === sessionID)
+      if (!session) throw new Error("Missing fixture session")
+      return session
+    })
+    ctx.session.update = ({ sessionID, metadata }: { sessionID: string; metadata: Record<string, unknown> }) => Effect.sync(() => {
+      const session = opened.find((entry) => entry.id === sessionID)
+      if (session) session.metadata = metadata
+    })
+    ctx.session.list = ({ parentID }: { parentID: string }) => Effect.succeed({ data: opened.filter((entry) => entry.parentID === parentID), cursor: {} })
+    ctx.session.prompt = (input: typeof prompts[number]) => Effect.sync(() => { prompts.push(input) })
+    const sessions = new SubagentSessions(ctx, brain)
+    const signal = new AbortController().signal
+    const writeRecord = (filename: string, value: unknown) => {
+      fs.mkdirSync(path.dirname(filename), { recursive: true })
+      fs.writeFileSync(filename, JSON.stringify(value))
+    }
+    try {
+      for (const [index, nativeChild] of children.entries()) {
+        writeRecord(path.join(brain, acpParent, ".system_generated", "subagents", `${nativeChild}.json`), { conversationId: nativeChild, subagentDescriptor: { role: launch.Role, typeName: launch.TypeName } })
+        const mailbox = path.join(brain, nativeChild, ".system_generated", "messages")
+        writeRecord(path.join(mailbox, "dddddddd-dddd-dddd-dddd-dddddddddddd.json"), {
+          sender: acpParent, recipient: nativeChild, content: launch.Prompt,
+          sourceMetadata: { tool: { conversationId: acpParent, toolCall: { name: "invoke_subagent", id: "call_launch", argumentsJson: JSON.stringify({ Subagents: [launch, launch] }) } } },
+        })
+        for (const [offset, filename] of ["eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee.json", "ffffffff-ffff-ffff-ffff-ffffffffffff.json"].entries()) {
+          writeRecord(path.join(mailbox, filename), {
+            sender: acpParent, recipient: nativeChild, content: `Message ${offset}`, timestamp: "2026-11-26T14:39:37Z", priority: "MESSAGE_PRIORITY_HIGH",
+            sourceMetadata: { tool: { conversationId: acpParent, toolCall: { name: "send_message", id: `call_send_${offset}` } } },
+          })
+        }
+        await sessions.create("ses-ambiguous-parent", { parentID: acpParent, callID: "call_launch", launches, index }, "gemini-4-neon", signal)
+      }
+      expect(opened).toHaveLength(2)
+      expect(prompts).toHaveLength(2)
+      await sessions.stop(opened[1].id)
+      for (const recipient of children) {
+        expect(await sessions.send("ses-ambiguous-parent", acpParent, "call_send_0", { Recipient: recipient, Message: "Message 0" }, "gemini-4-neon", signal)).toBeUndefined()
+      }
+      expect(opened).toHaveLength(2)
+      expect(prompts).toHaveLength(2)
+
+      const cards = await Promise.all([0, 1].map((index) => sessions.send("ses-new-parent", acpParent, `call_send_${index}`, { Recipient: children[0], Message: `Message ${index}` }, "gemini-4-neon", signal)))
+      expect(cards[0]?.sessionID).toBeDefined()
+      expect(cards[0]?.sessionID).toBe(cards[1]?.sessionID)
+      expect(opened.filter((session) => session.parentID === "ses-new-parent")).toHaveLength(1)
+      expect(prompts.filter((prompt) => prompt.sessionID === cards[0]?.sessionID).map((prompt) => prompt.text)).toEqual([launch.Prompt, "Message 0", "Message 1"])
+
+      const sibling = await sessions.send("ses-new-parent", acpParent, "call_send_0", { Recipient: children[1], Message: "Message 0" }, "gemini-4-neon", signal)
+      expect(sibling?.sessionID).toBeDefined()
+      expect(sibling?.sessionID).not.toBe(cards[0]?.sessionID)
+    } finally {
+      sessions.dispose()
+      fs.rmSync(brain, { recursive: true })
+    }
+  })
+
+  test.skipIf(process.platform !== "linux")("reuses a legacy child for send_message and projects only its continuation", async () => {
+    const brain = fs.mkdtempSync(path.join(os.tmpdir(), "agy-send-message-"))
+    const parentID = "ses-send-parent"
+    const childID = "ses_acp_child_legacy"
+    const acpParent = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    const acpChild = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    const launch = { Role: "Reviewer", TypeName: "research", Prompt: "Initial request", Model: "flash" }
+    const delivered = "Continue the check"
+    const timestamp = "2026-11-26T14:39:37Z"
+    const childData = path.join(brain, acpChild, ".system_generated")
+    const writeRecord = (filename: string, value: unknown) => {
+      fs.mkdirSync(path.dirname(filename), { recursive: true })
+      fs.writeFileSync(filename, JSON.stringify(value))
+    }
+    const prompts: Array<{ sessionID: string; text: string; metadata: Record<string, unknown>; delivery: string }> = []
+    const ctx = makeMockCtx()
+    let created = 0
+    let metadata: Record<string, unknown> = { unrelated: "Keep inherited metadata" }
+    ctx.session.get = () => Effect.succeed({ id: childID, parentID, title: "Reviewer · legacy", metadata })
+    ctx.session.list = () => Effect.succeed({ data: [], cursor: {} })
+    ctx.session.context = ({ sessionID }: { sessionID: string }) => Effect.succeed(sessionID === parentID ? [{
+      type: "assistant", content: [{ type: "tool", id: ACP_NATIVE_TOOL_ID_PREFIX + "call_launch", name: "subagent", state: { input: { agent: "research", prompt: launch.Prompt, sessionID: childID } } }],
+    }] : [])
+    ctx.session.update = (input: { metadata: Record<string, unknown> }) => Effect.sync(() => { metadata = input.metadata })
+    ctx.session.create = () => Effect.sync(() => { created++ })
+    ctx.session.prompt = (input: typeof prompts[number]) => Effect.sync(() => { prompts.push(input) })
+    const sessions = new SubagentSessions(ctx, brain)
+    try {
+      writeRecord(path.join(brain, acpParent, ".system_generated", "subagents", `${acpChild}.json`), { conversationId: acpChild, subagentDescriptor: { role: launch.Role, typeName: launch.TypeName } })
+      for (const [filename, name, id, content] of [
+        ["cccccccc-cccc-cccc-cccc-cccccccccccc.json", "invoke_subagent", "call_launch", launch.Prompt],
+        ["dddddddd-dddd-dddd-dddd-dddddddddddd.json", "send_message", "call_continue", delivered],
+      ]) {
+        writeRecord(path.join(childData, "messages", filename), {
+          sender: acpParent, recipient: acpChild, content, timestamp, priority: "MESSAGE_PRIORITY_HIGH",
+          sourceMetadata: { tool: { conversationId: acpParent, toolCall: { id, name, argumentsJson: JSON.stringify(launch) } } },
+        })
+      }
+      const steps = [
+        { step_index: 0, type: "SYSTEM_MESSAGE", status: "DONE", content: `[Message] sender=${acpParent} priority=MESSAGE_PRIORITY_HIGH content=Initial request` },
+        { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", content: "Original answer" },
+        { step_index: 2, type: "SYSTEM_MESSAGE", status: "DONE", content: `[Message] timestamp=${timestamp} sender=${acpParent} priority=MESSAGE_PRIORITY_HIGH content=${delivered}\n</SYSTEM_MESSAGE>` },
+        { step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "run_command", args: { CommandLine: '"du -sh /fixture"' } }] },
+        { step_index: 4, type: "GENERIC", status: "ERROR", content: "Fixture command failed" },
+        { step_index: 5, type: "PLANNER_RESPONSE", status: "DONE", content: "Continuation answer" },
+        { step_index: 6, type: "SYSTEM_MESSAGE", status: "DONE", content: `[Message] sender=${acpParent} priority=MESSAGE_PRIORITY_HIGH content=A later request` },
+        { step_index: 7, type: "PLANNER_RESPONSE", status: "DONE", content: "A later answer" },
+      ]
+      const log = path.join(childData, "logs", "transcript.jsonl")
+      fs.mkdirSync(path.dirname(log), { recursive: true })
+      fs.writeFileSync(log, steps.map((step) => JSON.stringify(step) + "\n").join(""))
+      const parentRequest = new AbortController()
+      const [card, repeated] = await Promise.all([0, 1].map(() => sessions.send(parentID, acpParent, "call_continue", { Recipient: acpChild, Message: delivered }, "gemini-4-neon", parentRequest.signal)))
+      expect(card).toMatchObject({ sessionID: childID, description: "Reviewer · legacy", prompt: delivered, created: false })
+      expect(repeated?.sessionID).toBe(childID)
+      expect(created).toBe(0)
+      expect(prompts).toMatchObject([{ sessionID: childID, text: delivered, delivery: "queue" }])
+      expect(prompts).toHaveLength(1)
+      expect(metadata.unrelated).toBe("Keep inherited metadata")
+      const runID = String(prompts[0].metadata[ACP_SUBAGENT_RUN_OPTION])
+      parentRequest.abort()
+      const stream = sessions.stream(childID, runID)
+      if (!stream) throw new Error("Continuation stream was not registered")
+      const parts = await readAllParts(stream)
+      expect(parts.filter((part) => part.type === "text-delta").map((part) => part.delta)).toEqual(["Continuation answer"])
+      expect(parts.filter((part) => part.type === "tool-call")).toMatchObject([{ toolName: "shell", providerExecuted: true }])
+
+      sessions.dispose()
+      ctx.session.context = ({ sessionID }: { sessionID: string }) => Effect.succeed(sessionID === childID ? [
+        { type: "user", text: delivered, metadata: prompts[0].metadata },
+        { type: "assistant", content: [
+          { type: "text", text: "Continuation ", native: { acpTranscriptRun: runID, acpTranscriptPart: "text_5" } },
+          { type: "tool", id: ACP_NATIVE_TOOL_ID_PREFIX + "child_3_0", native: { acpTranscriptRun: runID, acpTranscriptPart: ACP_NATIVE_TOOL_ID_PREFIX + "child_3_0", acpTranscriptToolFinal: true }, state: { status: "error" } },
+        ] },
+      ] : [])
+      ctx.session.list = () => Effect.succeed({ data: [{ id: childID, metadata }], cursor: {} })
+      const restored = new SubagentSessions(ctx, brain)
+      try {
+        const resumed = await restored.restoreStream(childID, runID)
+        if (!resumed) throw new Error("The unfinished run was not restored after reload")
+        const remaining = await readAllParts(resumed)
+        expect(remaining.filter((part) => part.type === "text-delta").map((part) => part.delta)).toEqual(["answer"])
+        expect(remaining.some((part) => part.type === "tool-call")).toBe(false)
+        expect(remaining.at(-1)).toMatchObject({ providerMetadata: { [ACP_PROVIDER_ID]: { acpTranscriptComplete: runID } } })
+
+        let releaseHistory!: () => void
+        let historyStarted!: () => void
+        const historyGate = new Promise<void>((resolve) => { releaseHistory = resolve })
+        const readingHistory = new Promise<void>((resolve) => { historyStarted = resolve })
+        ctx.session.context = () => Effect.promise(async () => {
+          historyStarted()
+          await historyGate
+          return [{ type: "user", text: delivered, metadata: prompts[0].metadata, time: { created: { epochMilliseconds: Date.now() - 1000 } } }]
+        })
+        const cancelling = new SubagentSessions(ctx, brain)
+        try {
+          const recovering = cancelling.restoreStream(childID, runID)
+          await readingHistory
+          await cancelling.stop(parentID, true)
+          releaseHistory()
+          expect(await recovering).toBeUndefined()
+          expect(await cancelling.restoreStream(childID, runID)).toBeUndefined()
+          expect(prompts).toHaveLength(1)
+          await cancelling.dispose()
+          const afterCancelReload = new SubagentSessions(ctx, brain)
+          try {
+            expect(await afterCancelReload.restoreStream(childID, runID)).toBeUndefined()
+          } finally {
+            await afterCancelReload.dispose()
+          }
+        } finally {
+          releaseHistory()
+          await cancelling.dispose()
+        }
+
+        ctx.session.context = ({ sessionID }: { sessionID: string }) => Effect.succeed(sessionID === childID ? [
+          { type: "user", text: delivered, metadata: prompts[0].metadata },
+          { type: "assistant", native: { acpTranscriptComplete: runID } },
+        ] : [])
+        expect((await restored.send(parentID, acpParent, "call_continue", { Recipient: acpChild, Message: delivered }, "gemini-4-neon", new AbortController().signal))?.sessionID).toBe(childID)
+        expect(created).toBe(0)
+        expect(prompts).toHaveLength(1)
+        expect(restored.stream(childID, runID)).toBeUndefined()
+      } finally {
+        restored.dispose()
+      }
+    } finally {
+      sessions.dispose()
+      fs.rmSync(brain, { recursive: true })
+    }
+  })
+
   test.skipIf(process.platform !== "linux")("links distinct child sessions and keeps their notices out of ACP", async () => {
     const parent = "ses-subagent-parent"
     const acpParent = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
@@ -411,15 +612,15 @@ describe("SessionBridgeManager native ACP tool results", () => {
       const parts = await readAllParts((await lm.doStream(parentRequest)).stream)
       expect(opened.map((session) => session.parentID)).toEqual([parent, parent])
       expect(new Set(opened.map((session) => session.title)).size).toBe(2)
-      expect(childPrompts).toEqual(opened.map((session, index) => ({ sessionID: session.id, text: `Look at ${index ? "B" : "A"}` })))
+      expect(childPrompts).toMatchObject(opened.map((session, index) => ({ sessionID: session.id, text: `Look at ${index ? "B" : "A"}`, delivery: "queue" })))
       expect(parts.filter((part) => part.type === "tool-call").map((part) => [part.toolName, part.providerExecuted, JSON.parse(part.input)])).toEqual(
         opened.map((session, index) => ["subagent", true, { agent: "research", description: session.title, model: "flash", prompt: childPrompts[index].text, sessionID: session.id }]),
       )
 
-      await bridge.handleInterrupt(parent)
       const child = (await lm.doStream({ prompt: [], headers: { "x-opencode-session-id": opened[0].id } })).stream
       const reader = child.getReader()
       expect((await reader.read()).value?.type).toBe("stream-start")
+      await bridge.handleInterrupt(parent)
       const notice = await readAllParts((await lm.doStream({ ...parentRequest, providerOptions: { "antigravity-acp": { [ACP_SUBAGENT_NOTICE_OPTION]: true } } })).stream)
       expect(notice.at(-1)?.finishReason.raw).toBe("acp_subagent_notice")
       await bridge.deleteSession(parent)

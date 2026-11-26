@@ -3,7 +3,7 @@ import { constants } from "node:fs"
 import { open, readdir, realpath, type FileHandle } from "node:fs/promises"
 import { setTimeout as delay } from "node:timers/promises"
 import { nativeToolDisplay, nativeToolOutput } from "./native-tool-display.js"
-import { ACP_NATIVE_TOOL_ID_PREFIX } from "./history-sanitizer.js"
+import { ACP_NATIVE_TOOL_ID_PREFIX, ACP_PROVIDER_ID } from "./history-sanitizer.js"
 
 const NATIVE_SESSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const RECORD_LIMIT = 256 * 1024
@@ -31,6 +31,44 @@ export interface SubagentSource {
   readonly callID: string
   readonly launches: readonly SubagentLaunch[]
   readonly index: number
+  readonly delivery?: SubagentDelivery
+  readonly childID?: string
+}
+
+export interface SubagentDelivery {
+  readonly childID: string
+  readonly marker: string
+  readonly launch: SubagentLaunch
+  readonly launchCallID: string
+}
+
+export interface SubagentReplay {
+  readonly text: ReadonlyMap<string, string>
+  readonly tools: ReadonlySet<string>
+}
+
+export function subagentMessage(input: unknown): { recipient: string; message: string } | undefined {
+  const args = object(input)
+  const recipient = nonempty(args.Recipient)
+  const message = nonempty(args.Message)
+  return recipient && NATIVE_SESSION_ID.test(recipient) && message ? { recipient, message } : undefined
+}
+
+export async function readSubagentDelivery(brain: string, parentID: string, callID: string, recipient: string, text: string, signal: AbortSignal): Promise<SubagentDelivery | undefined> {
+  if (!NATIVE_SESSION_ID.test(parentID) || !NATIVE_SESSION_ID.test(recipient)) return
+  const root = await openBrain(brain)
+  if (!root) return
+  try {
+    const deadline = Date.now() + DISCOVERY_MS
+    do {
+      signal.throwIfAborted()
+      const delivery = await findDelivery(root, parentID, callID, recipient, text)
+      if (delivery) return delivery
+      await delay(POLL_MS, undefined, { signal, ref: false })
+    } while (Date.now() < deadline)
+  } finally {
+    await root.close()
+  }
 }
 
 interface TranscriptTool {
@@ -69,9 +107,9 @@ export function isNativeSubagentParent(id: string): boolean {
   return NATIVE_SESSION_ID.test(id)
 }
 
-export function subagentTranscriptStream(brain: string, source: SubagentSource, signal: AbortSignal, onClose: () => void = () => {}): ReadableStream<LanguageModelV3StreamPart> {
+export function subagentTranscriptStream(brain: string, source: SubagentSource, signal: AbortSignal, onClose: () => void = () => {}, replay?: SubagentReplay): ReadableStream<LanguageModelV3StreamPart> {
   const controller = new AbortController()
-  const parts = followTranscript(brain, source, AbortSignal.any([controller.signal, signal]))
+  const parts = followTranscript(brain, source, AbortSignal.any([controller.signal, signal]), replay)
   return new ReadableStream({
     async pull(stream) {
       const next = await parts.next()
@@ -79,7 +117,17 @@ export function subagentTranscriptStream(brain: string, source: SubagentSource, 
       if (next.done) {
         onClose()
         stream.close()
-      } else stream.enqueue(next.value)
+      } else if (next.value.type === "stream-start") stream.enqueue(next.value)
+      else {
+        const part = next.value
+        const runID = `${source.parentID}:${source.callID}:${source.index}`
+        const native = "providerMetadata" in part ? part.providerMetadata?.[ACP_PROVIDER_ID] : undefined
+        const metadata = part.type === "finish"
+          ? { acpTranscriptComplete: part.finishReason.raw === "acp_subagent_transcript" ? runID : null }
+          : { ...native, acpTranscriptRun: runID, acpTranscriptPart: "id" in part ? part.id : "toolCallId" in part ? part.toolCallId : null }
+        const decorated = { ...part, providerMetadata: { [ACP_PROVIDER_ID]: metadata } }
+        stream.enqueue(decorated)
+      }
     },
     async cancel() {
       controller.abort()
@@ -89,14 +137,14 @@ export function subagentTranscriptStream(brain: string, source: SubagentSource, 
   })
 }
 
-async function* followTranscript(brain: string, source: SubagentSource, signal: AbortSignal): AsyncGenerator<LanguageModelV3StreamPart> {
+async function* followTranscript(brain: string, source: SubagentSource, signal: AbortSignal, replay?: SubagentReplay): AsyncGenerator<LanguageModelV3StreamPart> {
   yield { type: "stream-start", warnings: [] }
   const openedTools = new Map<string, string>()
   let root: FileHandle | undefined
   let finishReason = "acp_subagent_transcript"
   try {
     root = await openBrain(brain)
-    const child = root && await waitForChild(root, source, signal)
+    const child = root && (source.delivery?.childID ?? await waitForChild(root, source, signal))
     if (!root || !child) {
       finishReason = "acp_subagent_unavailable"
       yield* textParts("unavailable", "Antigravity did not expose a matching local transcript for this subagent.")
@@ -105,6 +153,7 @@ async function* followTranscript(brain: string, source: SubagentSource, signal: 
       let stamp: string | undefined
       let terminal: { at: number; id?: string; text?: string } | undefined
       let steps: readonly Step[] = []
+      let revision = ""
       const publishedResponses = new Set<number>()
       const finishedTasks = new Map<number, TaskResult>()
       while (Date.now() - lastChange < (steps.length ? IDLE_MS : DISCOVERY_MS)) {
@@ -112,20 +161,24 @@ async function* followTranscript(brain: string, source: SubagentSource, signal: 
         const file = await managedFile(root, [child, ".system_generated", "logs", "transcript.jsonl"], TRANSCRIPT_LIMIT, stamp)
         if (file) {
           stamp = file.stamp
-          steps = parseTranscript(file.text)
-          if (steps.length) lastChange = Date.now()
-          terminal = undefined
+          steps = deliverySteps(parseTranscript(file.text), source)
+          const nextRevision = JSON.stringify(steps)
+          if (nextRevision !== revision) {
+            revision = nextRevision
+            if (steps.length) lastChange = Date.now()
+            terminal = undefined
+          }
         }
         if (file || openedTools.size) {
           if (steps.some((step) => step.type === "GENERIC" && step.status === "RUNNING" && !finishedTasks.has(step.index))) {
             await readFinishedTasks(root, child, finishedTasks)
           }
-          yield* projectSteps(steps, publishedResponses, openedTools, finishedTasks)
+          yield* projectSteps(steps, publishedResponses, openedTools, finishedTasks, replay)
           terminal ??= transcriptEnding(steps, openedTools.size > 0, source.parentID, child)
         }
         if (terminal && Date.now() >= terminal.at) {
           if (terminal.id === "transcript_error") finishReason = "acp_subagent_error"
-          if (terminal.id && terminal.text) yield* textParts(terminal.id, terminal.text)
+          if (terminal.id && terminal.text) yield* textParts(terminal.id, terminal.text, replay?.text.get(terminal.id))
           break
         }
         await delay(POLL_MS, undefined, { signal, ref: false })
@@ -148,6 +201,49 @@ async function* followTranscript(brain: string, source: SubagentSource, signal: 
     yield { type: "tool-result", toolCallId, toolName, result: "Antigravity did not record a final result for this tool call.", isError: true }
   }
   yield { type: "finish", finishReason: { unified: "stop", raw: finishReason }, usage: EMPTY_USAGE }
+}
+
+async function findDelivery(root: FileHandle, parentID: string, callID: string, childID: string, text: string): Promise<SubagentDelivery | undefined> {
+  if (!NATIVE_SESSION_ID.test(parentID) || !NATIVE_SESSION_ID.test(childID)) return
+  const descriptor = object(await managedJson(root, [parentID, ".system_generated", "subagents", `${childID}.json`]))
+  const agent = object(descriptor.subagentDescriptor)
+  if (descriptor.conversationId !== childID || !nonempty(agent.role)) return
+  const messages: Record<string, unknown>[] = []
+  const mailbox = [childID, ".system_generated", "messages"]
+  for (const file of await managedEntries(root, mailbox)) {
+    if (!file.endsWith(".json") || !NATIVE_SESSION_ID.test(file.slice(0, -5))) continue
+    const message = object(await managedJson(root, [...mailbox, file]))
+    const tool = object(object(message.sourceMetadata).tool)
+    if (message.sender === parentID && message.recipient === childID && tool.conversationId === parentID) messages.push(message)
+  }
+  const deliveries = messages.filter((message) => {
+    const call = object(object(object(message.sourceMetadata).tool).toolCall)
+    return call.id === callID && call.name === "send_message" && message.content === text
+  })
+  if (deliveries.length !== 1) return
+  const delivered = deliveries[0]
+  const timestamp = nonempty(delivered.timestamp)?.replace(/\.\d+Z$/, "Z")
+  const priority = nonempty(delivered.priority)
+  if (!timestamp || !priority) return
+  const marker = `[Message] timestamp=${timestamp} sender=${parentID} priority=${priority} content=${text}\n</SYSTEM_MESSAGE>`
+  const launches = messages.filter((message) => object(object(object(message.sourceMetadata).tool).toolCall).name === "invoke_subagent")
+  if (launches.length !== 1) return
+  const call = object(object(object(launches[0].sourceMetadata).tool).toolCall)
+  const launchCallID = nonempty(call.id)
+  const input = typeof call.argumentsJson === "string" ? parseJson(call.argumentsJson) : undefined
+  const launch = subagentLaunches(input).find((entry) => entry.prompt === launches[0].content && entry.role === agent.role && (!entry.agent || entry.agent === agent.typeName))
+  if (!launchCallID || !launch) return
+  return { childID, marker, launch, launchCallID }
+}
+
+function deliverySteps(steps: readonly Step[], source: SubagentSource): Step[] {
+  const delivery = source.delivery
+  const boundaries = delivery ? steps.filter((step) => step.type === "SYSTEM_MESSAGE" && step.text?.includes(delivery.marker)) : []
+  if (delivery && boundaries.length !== 1) return []
+  const start = boundaries[0]?.index ?? steps[0]?.index ?? 0
+  // 下一条父消息属于下一次续步，避免首轮把后续回复提前写入历史。
+  const end = steps.find((step) => step.index > start && step.type === "SYSTEM_MESSAGE" && step.text?.includes(`sender=${source.parentID} priority=`))?.index ?? Infinity
+  return steps.filter((step) => step.index >= start && step.index < end)
 }
 
 async function waitForChild(root: FileHandle, source: SubagentSource, signal: AbortSignal): Promise<string | undefined> {
@@ -188,26 +284,28 @@ async function waitForChild(root: FileHandle, source: SubagentSource, signal: Ab
   } while (Date.now() < deadline)
 }
 
-function* projectSteps(steps: readonly Step[], published: Set<number>, opened: Map<string, string>, finishedTasks: ReadonlyMap<number, TaskResult>): Generator<LanguageModelV3StreamPart> {
+function* projectSteps(steps: readonly Step[], published: Set<number>, opened: Map<string, string>, finishedTasks: ReadonlyMap<number, TaskResult>, replay?: SubagentReplay): Generator<LanguageModelV3StreamPart> {
   for (let position = 0; position < steps.length; position++) {
     const step = steps[position]
     if (step.type !== "PLANNER_RESPONSE" || step.status !== "DONE") continue
     const first = !published.has(step.index)
     if (first) {
       published.add(step.index)
-      if (step.thinking) {
+      if (step.thinking && replay?.text.get(`thinking_${step.index}`) !== step.thinking) {
         const id = `thinking_${step.index}`
+        const previous = replay?.text.get(id) ?? ""
         yield { type: "reasoning-start", id }
-        yield { type: "reasoning-delta", id, delta: step.thinking }
+        yield { type: "reasoning-delta", id, delta: step.thinking.startsWith(previous) ? step.thinking.slice(previous.length) : step.thinking }
         yield { type: "reasoning-end", id }
       }
-      if (step.text) yield* textParts(`text_${step.index}`, step.text)
+      if (step.text) yield* textParts(`text_${step.index}`, step.text, replay?.text.get(`text_${step.index}`))
     }
     // agy 将当前响应的工具结果按调用顺序写入后续 GENERIC 步骤。
     for (const [index, tool] of step.tools.entries()) {
       const candidate = steps[position + index + 1]
       const result = candidate?.type === "GENERIC" && candidate.index === step.index + index + 1 ? candidate : undefined
       const id = `${ACP_NATIVE_TOOL_ID_PREFIX}child_${step.index}_${index}`
+      if (replay?.tools.has(id)) continue
       const task = result?.status === "RUNNING" ? finishedTasks.get(result.index) : undefined
       const finished = task?.name === tool.name ? task : undefined
       const failed = result?.status === "ERROR" || result?.status === "CANCELLED" || Boolean(result?.error) || finished?.failed === true
@@ -223,7 +321,7 @@ function* projectSteps(steps: readonly Step[], published: Set<number>, opened: M
         opened.delete(id)
         const output = nativeToolOutput({ ...update, rawOutput: finished?.text ?? result?.error ?? result?.text }, name, failed)
         // 工具只回放记录，OpenCode 不会再次执行。
-        yield { type: "tool-result", toolCallId: id, toolName: name, result: output, isError: failed }
+        yield { type: "tool-result", toolCallId: id, toolName: name, result: output, isError: failed, providerMetadata: { [ACP_PROVIDER_ID]: { acpTranscriptToolFinal: true } } }
       }
     }
   }
@@ -290,7 +388,9 @@ function parseTranscript(text: string): Step[] {
   return [...rows.values()].sort((a, b) => a.index - b.index)
 }
 
-function* textParts(id: string, delta: string): Generator<LanguageModelV3StreamPart> {
+function* textParts(id: string, text: string, previous = ""): Generator<LanguageModelV3StreamPart> {
+  const delta = text.startsWith(previous) ? text.slice(previous.length) : text
+  if (!delta) return
   yield { type: "text-start", id }
   yield { type: "text-delta", id, delta }
   yield { type: "text-end", id }
