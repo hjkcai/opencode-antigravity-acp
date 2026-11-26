@@ -8,6 +8,7 @@ import {
 } from "./history-sanitizer.js"
 import { AcpRpc } from "./rpc.js"
 import { SessionBridgeManager } from "./session-bridge.js"
+import { createAcpUserIdTag, markAcpSteerBoundary, STEER_BOUNDARY_SOURCE } from "./steering.js"
 
 function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
   return models.map((m) => ({
@@ -116,8 +117,21 @@ export default Plugin.define({
       // opt-out (schemas are never injected either way).
       yield* ctx.session.hook("context", (input) =>
         Effect.sync(() => {
+          const lastAssistant = input.messages.findLastIndex((message) => message.role === "assistant")
+          input.messages = input.messages.filter((message, index) => {
+            if (message.metadata?.source !== STEER_BOUNDARY_SOURCE) return true
+            if (index > lastAssistant && input.model.providerID === ACP_PROVIDER_ID) markAcpSteerBoundary(input.options)
+            return false
+          })
           if (input.model.providerID === ACP_PROVIDER_ID) {
             sanitizeForAcpModel(input.messages as any[])
+            // The AI SDK adapter drops OpenCode message IDs. The bridge
+            // reads these tags and strips them before sending anything to agy.
+            const tag = createAcpUserIdTag(input.options)
+            input.messages = input.messages.map((message) => {
+              if (message.role !== "user" || !message.id) return message
+              return { ...message, content: [...message.content, { type: "text", text: tag + message.id }] }
+            })
             bridge.updateContextSnapshot(input.sessionID, {
               systemText: "",
               agent: input.agent,
@@ -139,15 +153,20 @@ export default Plugin.define({
         }),
       )
 
-      yield* ctx.session.hook("compaction", (input) => Effect.sync(() => {
-        if (input.model.providerID === ACP_PROVIDER_ID) sanitizeForAcpModel(input.messages)
-        else sanitizeForNonAcpModel(input.messages)
-      }))
-
-      yield* ctx.session.hook("generate", (input) => Effect.sync(() => {
-        if (input.model.providerID === ACP_PROVIDER_ID) sanitizeForAcpModel(input.messages)
-        else sanitizeForNonAcpModel(input.messages)
-      }))
+      for (const kind of ["compaction", "generate"] as const) {
+        yield* ctx.session.hook(kind, (input) => Effect.sync(() => {
+          const last = input.messages.at(-1)
+          const part = last?.content[0]
+          if (kind === "generate" && last?.role === "user" && part?.type === "text" && bridge.prepareUsageRecording(input.sessionID, input.model.providerID, part.text, input.options)) {
+            input.system = []
+            input.messages = []
+            return
+          }
+          input.messages = input.messages.filter((message) => message.metadata?.source !== STEER_BOUNDARY_SOURCE)
+          if (input.model.providerID === ACP_PROVIDER_ID) sanitizeForAcpModel(input.messages)
+          else sanitizeForNonAcpModel(input.messages)
+        }))
+      }
 
       // Pass exact sessionID, request kind, and selected variant into LanguageModelV3.doStream via headers
       yield* ctx.session.hook(
@@ -167,6 +186,7 @@ export default Plugin.define({
         "title",
         (input) =>
           Effect.sync(() => {
+            input.messages = input.messages.filter((message) => message.metadata?.source !== STEER_BOUNDARY_SOURCE)
             if (input.model.providerID !== ACP_PROVIDER_ID) {
               sanitizeForNonAcpModel(input.messages)
               return
@@ -224,12 +244,15 @@ export default Plugin.define({
       yield* Effect.forkScoped(
         ctx.event
           .subscribe({
-            types: ["session.execution.interrupted", "session.execution.failed", "session.deleted"],
+            types: [
+              "session.execution.interrupted", "session.execution.failed", "session.execution.succeeded", "session.deleted",
+              "session.inbox.enqueued", "session.inbox.delivery.changed", "session.inbox.cancelled", "session.inbox.delivered",
+            ],
           })
           .pipe(
-            Stream.runForEach((evt: any) => {
+            Stream.runForEach((evt) => {
               const sid = evt?.data?.sessionID
-              if (typeof sid !== "string" || sid.length === 0 || !bridge.hasSession(sid)) {
+              if (typeof sid !== "string" || sid.length === 0) {
                 return Effect.void
               }
               return Effect.promise(async () => {
@@ -237,6 +260,20 @@ export default Plugin.define({
                   await bridge.deleteSession(sid)
                   return
                 }
+                if (evt.type === "session.inbox.enqueued") {
+                  if (evt.data.item.type === "user") bridge.trackInboxUser(sid, evt.data.inboxID, evt.data.item.delivery)
+                  return
+                }
+                if (evt.type === "session.inbox.delivery.changed") {
+                  bridge.changeInboxDelivery(sid, evt.data.inboxID, evt.data.delivery)
+                  return
+                }
+                if (evt.type === "session.inbox.delivered" || evt.type === "session.inbox.cancelled") {
+                  bridge.settleInboxUser(sid, evt.data.inboxID, evt.type === "session.inbox.delivered")
+                  return
+                }
+                await bridge.finishSteeringInbox(sid)
+                if (evt.type === "session.execution.succeeded") return
                 await bridge.handleInterrupt(
                   sid,
                   evt.type === "session.execution.interrupted"

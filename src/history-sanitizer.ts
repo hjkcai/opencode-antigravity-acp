@@ -469,28 +469,24 @@ export function buildThinAcpPromptBlocks(prompt: LanguageModelV3Prompt): AcpCont
     lastUserIdx--
   }
   const currentUserMsg = lastUserIdx >= 0 ? nonSystem[lastUserIdx] : undefined
+  const blocks = currentUserMsg?.role === "user" ? buildUserContentBlocks(currentUserMsg) : []
+  return blocks.length > 0 ? blocks : [{ type: "text", text: "Continue." }]
+}
+
+type UserMessage = Extract<LanguageModelV3Prompt[number], { role: "user" }>
+
+function buildUserContentBlocks(message: UserMessage): AcpContentBlock[] {
   const blocks: AcpContentBlock[] = []
-  if (currentUserMsg && currentUserMsg.role === "user") {
-    for (const part of currentUserMsg.content) {
-      if (part.type === "text") {
-        if (part.text.length > 0) {
-          blocks.push({ type: "text", text: part.text })
-        }
-      } else if (part.type === "file") {
-        const b64 = fileDataToBase64(part.data)
-        if (part.mediaType.startsWith("image/") && b64) {
-          blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
-        } else {
-          blocks.push({
-            type: "text",
-            text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]`,
-          })
-        }
+  for (const part of message.content) {
+    if (part.type === "text" && part.text.length > 0) blocks.push({ type: "text", text: part.text })
+    if (part.type === "file") {
+      const b64 = fileDataToBase64(part.data)
+      if (part.mediaType.startsWith("image/") && b64) {
+        blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
+      } else {
+        blocks.push({ type: "text", text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]` })
       }
     }
-  }
-  if (blocks.length === 0) {
-    blocks.push({ type: "text", text: "Continue." })
   }
   return blocks
 }
@@ -595,7 +591,7 @@ function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
  */
 export function buildTextOnlyHandoffPromptBlocks(
   prompt: LanguageModelV3Prompt,
-  options?: { readonly maxChars?: number },
+  options?: { readonly maxChars?: number; readonly currentUsers?: readonly UserMessage[] },
 ): AcpContentBlock[] {
   const maxChars = options?.maxChars ?? 16_000
   const nonSystem = prompt.filter((m) => m.role !== "system")
@@ -607,7 +603,9 @@ export function buildTextOnlyHandoffPromptBlocks(
     lastUserIdx--
   }
   const currentUserMsg = lastUserIdx >= 0 ? nonSystem[lastUserIdx] : undefined
-  const priorMsgs = lastUserIdx > 0 ? nonSystem.slice(0, lastUserIdx) : []
+  const currentUsers = options?.currentUsers ?? (currentUserMsg?.role === "user" ? [currentUserMsg] : [])
+  const firstCurrent = currentUsers[0] ? nonSystem.indexOf(currentUsers[0]) : -1
+  const priorMsgs = firstCurrent > 0 ? nonSystem.slice(0, firstCurrent) : []
 
   const lines: string[] = []
   for (const msg of priorMsgs) {
@@ -648,25 +646,7 @@ export function buildTextOnlyHandoffPromptBlocks(
     })
   }
 
-  if (currentUserMsg && currentUserMsg.role === "user") {
-    for (const part of currentUserMsg.content) {
-      if (part.type === "text") {
-        if (part.text.length > 0) {
-          blocks.push({ type: "text", text: part.text })
-        }
-      } else if (part.type === "file") {
-        const b64 = fileDataToBase64(part.data)
-        if (part.mediaType.startsWith("image/") && b64) {
-          blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
-        } else {
-          blocks.push({
-            type: "text",
-            text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]`,
-          })
-        }
-      }
-    }
-  }
+  blocks.push(...currentUsers.flatMap(buildUserContentBlocks))
 
   if (blocks.length === 0) {
     blocks.push({ type: "text", text: "Continue." })
