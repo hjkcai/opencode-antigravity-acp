@@ -1,3 +1,4 @@
+import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import { afterEach, describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
@@ -12,9 +13,11 @@ import {
   resolveAcpAuthMethod,
   resolveAgyBinary,
   type AcpDiscoveredModel,
+  type AcpProcess,
   type AcpSessionUpdate,
 } from "../src/acp-client.js"
 import {
+  ACP_NATIVE_TOOL_ID_PREFIX,
   API_ERROR_ABORT_PATTERN,
   TEXT_ONLY_HANDOFF_HEADER,
   UNSAFE_INTERNAL_SIGNATURE,
@@ -150,7 +153,7 @@ describe("McpRelayServer", () => {
 })
 
 describe("SessionBridgeManager native ACP tool results", () => {
-  async function streamToolUpdates(updates: readonly AcpSessionUpdate[]) {
+  async function streamToolUpdates(updates: readonly AcpSessionUpdate[], requestKind = "primary") {
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
       createProc: ({ onUpdate }) => ({
         isClosed: false,
@@ -171,7 +174,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
       const lm = bridge.createLanguageModel("gemini-4-neon")
       const { stream } = await lm.doStream({
         prompt: [{ role: "user", content: [{ type: "text", text: "Check the tool result" }] }],
-        headers: { "x-opencode-session-id": "ses-native-tools" },
+        headers: { "x-opencode-session-id": "ses-native-tools", "x-opencode-request-kind": requestKind },
       })
       return await readAllParts(stream)
     } finally {
@@ -181,36 +184,36 @@ describe("SessionBridgeManager native ACP tool results", () => {
 
   test("keeps the announced tool name on terminal updates with an omitted or changed name", async () => {
     const parts = await streamToolUpdates([
-      { sessionUpdate: "tool_call", toolCallId: "read", name: "read_file", status: "pending" },
-      { sessionUpdate: "tool_call", toolCallId: "run", name: "run_command", status: "in_progress" },
+      { sessionUpdate: "tool_call", toolCallId: "read", name: "read_file", status: "pending", rawInput: { Path: "/project/a.txt" } },
+      { sessionUpdate: "tool_call", toolCallId: "run", name: "run_command", status: "in_progress", rawInput: { CommandLine: "pwd" } },
       { sessionUpdate: "tool_call_update", toolCallId: "read", status: "completed", rawOutput: "file text" },
-      { sessionUpdate: "tool_call_update", toolCallId: "run", name: "execute", status: "failed", rawOutput: "command failed" },
+      { sessionUpdate: "tool_call_update", toolCallId: "run", name: "read_file", status: "failed", rawOutput: "command failed" },
     ])
 
     const calls = parts.filter((p) => p.type === "tool-call")
     expect(calls.map((p) => [p.toolCallId, p.toolName])).toEqual([
-      ["read", "acp_read_file"],
-      ["run", "acp_run_command"],
+      [ACP_NATIVE_TOOL_ID_PREFIX + "read", "read"],
+      [ACP_NATIVE_TOOL_ID_PREFIX + "run", "shell"],
     ])
     const results = parts.filter((p) => p.type === "tool-result")
     expect(results.map((p) => [p.toolCallId, p.toolName, p.result, p.isError])).toEqual([
-      ["read", "acp_read_file", "file text", false],
-      ["run", "acp_run_command", "command failed", true],
+      [ACP_NATIVE_TOOL_ID_PREFIX + "read", "read", { type: "content", value: [{ type: "text", text: "file text" }] }, false],
+      [ACP_NATIVE_TOOL_ID_PREFIX + "run", "shell", "command failed", true],
     ])
   })
 
   test("marks an unfinished tool as unknown with its original name when the turn ends", async () => {
     const parts = await streamToolUpdates([
-      { sessionUpdate: "tool_call", toolCallId: "run", name: "run_command", status: "pending" },
+      { sessionUpdate: "tool_call", toolCallId: "run", name: "run_command", status: "pending", rawInput: { CommandLine: "pwd" } },
       { sessionUpdate: "tool_call_update", toolCallId: "run", status: "in_progress", kind: "execute" },
     ])
 
     const results = parts.filter((p) => p.type === "tool-result")
     expect(results).toHaveLength(1)
     expect(results[0]).toMatchObject({
-      toolCallId: "run",
-      toolName: "acp_run_command",
-      result: { status: "unknown" },
+      toolCallId: ACP_NATIVE_TOOL_ID_PREFIX + "run",
+      toolName: "shell",
+      result: "ACP did not report a final status for this tool call.",
       isError: true,
     })
     expect(parts.at(-1)?.finishReason?.unified).toBe("stop")
@@ -218,17 +221,300 @@ describe("SessionBridgeManager native ACP tool results", () => {
 
   test("uses the result when the initial tool call already reports a terminal status", async () => {
     const parts = await streamToolUpdates([
-      { sessionUpdate: "tool_call", toolCallId: "read", kind: "read", status: "completed", rawOutput: "file text" },
+      { sessionUpdate: "tool_call", toolCallId: "read", kind: "read", status: "completed", locations: [{ path: "/project/a.txt" }], rawOutput: "file text" },
     ])
 
     const results = parts.filter((p) => p.type === "tool-result")
     expect(results).toHaveLength(1)
     expect(results[0]).toMatchObject({
-      toolCallId: "read",
-      toolName: "acp_read",
-      result: "file text",
+      toolCallId: ACP_NATIVE_TOOL_ID_PREFIX + "read",
+      toolName: "read",
+      result: { type: "content", value: [{ type: "text", text: "file text" }] },
       isError: false,
     })
+  })
+
+  test("renders the actual ACP file diffs even when rawOutput is empty", async () => {
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", toolCallId: "edit", name: "edit_file", kind: "edit", status: "in_progress", rawInput: { Path: "/project/a.txt", Target: "old", Replacement: "new" } },
+      { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Applying the change" } },
+      { sessionUpdate: "tool_call_update", toolCallId: "edit", status: "completed", rawOutput: {}, content: [
+        { type: "diff", path: "/project/a.txt", oldText: "before\nold\n", newText: "before\nnew\n" },
+        { type: "diff", path: "/project/b.txt", oldText: "removed\n", newText: "" },
+      ] },
+      { sessionUpdate: "tool_call", toolCallId: "write", name: "write_to_file", status: "completed", content: [
+        { type: "diff", path: "/project/c.txt", oldText: null, newText: "created\n" },
+      ] },
+      { sessionUpdate: "tool_call", toolCallId: "overwrite", name: "write_to_file", status: "in_progress", rawInput: { Path: "/project/d.txt", Content: "after\n" } },
+      { sessionUpdate: "tool_call_update", toolCallId: "overwrite", status: "completed", content: [
+        { type: "diff", path: "/project/d.txt", oldText: "before\n", newText: "after\n" },
+      ] },
+    ])
+
+    expect(parts.some((p) => p.type === "reasoning-delta")).toBe(false)
+    const calls = parts.filter((p) => p.type === "tool-call")
+    expect(calls.map((p) => [p.toolName, JSON.parse(p.input)])).toEqual([
+      ["edit", { path: "/project/a.txt", oldString: "before\nold\n", newString: "before\nnew\n" }],
+      ["edit", { path: "/project/b.txt", oldString: "removed\n", newString: "" }],
+      ["write", { path: "/project/c.txt", content: "created\n" }],
+      ["edit", { path: "/project/d.txt", oldString: "before\n", newString: "after\n" }],
+    ])
+    expect(calls.every((p) => p.providerExecuted && p.dynamic)).toBe(true)
+    expect(parts.filter((p) => p.type === "tool-result").map((p) => p.toolCallId)).toEqual(calls.map((p) => p.toolCallId))
+  })
+
+  test("keeps late shell arguments, earlier output and a single terminal result", async () => {
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Checking the files" } },
+      { sessionUpdate: "tool_call", toolCallId: "shell", name: "run_command", status: "in_progress", title: "Print greeting" },
+      { sessionUpdate: "tool_call_update", toolCallId: "shell", rawInput: { COMMAND_LINE: "printf hello", Cwd: "/project", Summary: "Print greeting" } },
+      { sessionUpdate: "tool_call_update", toolCallId: "shell", rawOutput: { stdout: "hello\n", stderr: "warning\n", exit_code: 2 } },
+      { sessionUpdate: "tool_call_update", toolCallId: "shell", status: "failed", rawOutput: null, content: [{ type: "content", content: { type: "text", text: "hello\n" } }] },
+      { sessionUpdate: "tool_call", toolCallId: "shell", status: "failed" },
+    ])
+
+    const calls = parts.filter((p) => p.type === "tool-call")
+    expect(calls).toHaveLength(1)
+    expect(JSON.parse(calls[0].input)).toEqual({ command: "printf hello", description: "Print greeting", workdir: "/project" })
+    expect(parts.filter((p) => p.type === "tool-result")).toMatchObject([
+      { toolCallId: calls[0].toolCallId, toolName: "shell", isError: true, result: "hello\nwarning\nExit code 2" },
+    ])
+    expect(parts.filter((p) => p.type === "reasoning-delta").map((p) => p.delta)).toEqual(["Checking the files"])
+  })
+
+  test("maps search arguments and output to the native grep block", async () => {
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", toolCallId: "search", name: "search", status: "in_progress", args: { SearchPath: "/project", Query: "needle", Includes: ["*.txt", "*.md"] }, content: [{ type: "content", content: { type: "text", text: "Searching" } }] },
+      { sessionUpdate: "tool_call_update", toolCallId: "search", status: "completed", rawInput: null, args: { Query: "different query" }, rawOutput: { matches: ["sample.txt:2:needle"] }, content: [] },
+    ])
+    const call = parts.find((p) => p.type === "tool-call")
+    expect(call).toMatchObject({ toolName: "grep", providerExecuted: true })
+    expect(JSON.parse(call.input)).toEqual({ path: "/project", pattern: "needle", include: "*.txt, *.md" })
+    expect(parts.find((p) => p.type === "tool-result")).toMatchObject({
+      toolCallId: call.toolCallId,
+      toolName: "grep",
+      result: { type: "content", value: [{ type: "text", text: "sample.txt:2:needle" }] },
+    })
+  })
+
+  test("maps late Read paths and line ranges for successful and failed reads without duplicate reasoning", async () => {
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", toolCallId: "read", name: "view_file", status: "in_progress" },
+      { sessionUpdate: "tool_call_update", toolCallId: "read", status: "completed", rawInput: { AbsolutePath: "/project/a.txt", start_line: 2, EndLine: 8 } },
+      { sessionUpdate: "tool_call", toolCallId: "missing", name: "read_file", status: "in_progress", locations: [{ path: "/project/missing.txt" }] },
+      { sessionUpdate: "tool_call_update", toolCallId: "missing", status: "failed", rawOutput: { error: "File not found" } },
+    ])
+    expect(parts.filter((p) => p.type === "tool-call").map((p) => [p.toolName, JSON.parse(p.input)])).toEqual([
+      ["read", { path: "/project/a.txt", offset: 2, limit: 6 }],
+      ["read", { path: "/project/missing.txt" }],
+    ])
+    expect(parts.filter((p) => p.type === "tool-result").at(-1)).toMatchObject({ toolName: "read", result: "File not found", isError: true })
+    expect(parts.some((p) => p.type === "reasoning-delta")).toBe(false)
+  })
+
+  test("renders successful full SKILL.md reads as provider-executed skill calls", async () => {
+    const skillPath = "/home/user/.gemini/config/skills/writing-style/SKILL.md"
+    const content = [{ type: "content", content: { type: "text", text: "Skill instructions from Antigravity" } }]
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", toolCallId: "skill", name: "read_file", status: "in_progress" },
+      { sessionUpdate: "tool_call_update", toolCallId: "skill", rawInput: { AbsolutePath: skillPath }, content },
+      { sessionUpdate: "tool_call_update", toolCallId: "skill", status: "completed", rawInput: null },
+      { sessionUpdate: "tool_call_update", toolCallId: "skill", status: "completed" },
+      { sessionUpdate: "tool_call", toolCallId: "grouped", kind: "read", status: "completed", locations: [{ path: ".agents/skills/team/release/SKILL.md" }] },
+      { sessionUpdate: "tool_call", toolCallId: "windows", name: "view_file", status: "completed", args: { file_path: "C:\\project\\.agents\\skills\\review\\SKILL.md" } },
+    ])
+
+    const calls = parts.filter((p) => p.type === "tool-call")
+    expect(calls.map((p) => [p.toolCallId, p.toolName, JSON.parse(p.input)])).toEqual([
+      [ACP_NATIVE_TOOL_ID_PREFIX + "skill", "skill", { path: skillPath, id: "writing-style" }],
+      [ACP_NATIVE_TOOL_ID_PREFIX + "grouped", "skill", { path: ".agents/skills/team/release/SKILL.md", id: "release" }],
+      [ACP_NATIVE_TOOL_ID_PREFIX + "windows", "skill", { path: "C:\\project\\.agents\\skills\\review\\SKILL.md", id: "review" }],
+    ])
+    expect(calls.every((p) => p.providerExecuted && p.dynamic)).toBe(true)
+    const results = parts.filter((p) => p.type === "tool-result")
+    expect(results.map((p) => p.toolCallId)).toEqual(calls.map((p) => p.toolCallId))
+    expect(results[0]).toMatchObject({ toolName: "skill", isError: false, result: { type: "content", value: [{ type: "text", text: "Skill instructions from Antigravity" }] } })
+    expect(parts.some((p) => p.type === "reasoning-delta")).toBe(false)
+  })
+
+  test("keeps failed, partial and ordinary SKILL.md reads as Read calls", async () => {
+    const skillPath = "/project/.agents/skills/review/SKILL.md"
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", toolCallId: "failed", name: "read_file", status: "failed", rawInput: { Path: skillPath }, rawOutput: "File not found" },
+      { sessionUpdate: "tool_call", toolCallId: "pending", name: "read_file", status: "in_progress", rawInput: { Path: skillPath } },
+      { sessionUpdate: "tool_call", toolCallId: "offset", name: "read_file", status: "completed", rawInput: { Path: skillPath, StartLineNumber: 2 } },
+      { sessionUpdate: "tool_call", toolCallId: "limit", name: "read_file", status: "completed", rawInput: { Path: skillPath, LineLimit: 5 } },
+      { sessionUpdate: "tool_call", toolCallId: "end", name: "read_file", status: "completed", rawInput: { Path: skillPath, EndLine: 5 } },
+      { sessionUpdate: "tool_call", toolCallId: "location", kind: "read", status: "completed", locations: [{ path: skillPath, line: 3 }] },
+      { sessionUpdate: "tool_call", toolCallId: "outline", name: "view_file_outline", status: "completed", rawInput: { AbsolutePath: skillPath } },
+      { sessionUpdate: "tool_call", toolCallId: "ordinary", name: "read_file", status: "completed", rawInput: { Path: "/project/docs/SKILL.md" } },
+      { sessionUpdate: "tool_call", toolCallId: "root", name: "read_file", status: "completed", rawInput: { Path: "/project/skills/SKILL.md" } },
+      { sessionUpdate: "tool_call", toolCallId: "escape", name: "read_file", status: "completed", rawInput: { Path: "/project/skills/review/../../docs/SKILL.md" } },
+      { sessionUpdate: "tool_call", toolCallId: "write", name: "write_file", status: "completed", rawInput: { Path: skillPath, Content: "Updated instructions" } },
+    ])
+
+    const calls = parts.filter((p) => p.type === "tool-call")
+    expect(calls).toHaveLength(11)
+    expect(calls.filter((p) => p.toolName === "read")).toHaveLength(10)
+    expect(calls.some((p) => p.toolName === "skill")).toBe(false)
+    expect(parts.filter((p) => p.type === "tool-result").find((p) => p.toolCallId === ACP_NATIVE_TOOL_ID_PREFIX + "failed")).toMatchObject({ toolName: "read", isError: true, result: "File not found" })
+    expect(parts.some((p) => p.type === "reasoning-delta")).toBe(false)
+  })
+
+  test("maps ACP kinds, replacement chunks and both forms of web search", async () => {
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", toolCallId: "search", kind: "search", status: "completed", rawInput: { search_path: "/project", Pattern: "needle" } },
+      { sessionUpdate: "tool_call", toolCallId: "edit", name: "multi_replace_file_content", status: "completed", rawInput: {
+        target_file: "/project/a.txt",
+        replacement_chunks: [{ target_content: "old", replacement_content: "" }, { target_content: "old2", replacement_content: "new2" }],
+      } },
+      { sessionUpdate: "tool_call", toolCallId: "write", kind: "edit", status: "completed", rawInput: { TargetFile: "/project/b.txt", code_content: "text", target_content: "old", replacement_content: "new" } },
+      { sessionUpdate: "tool_call", toolCallId: "url", name: "search_web", status: "completed", rawInput: { URL: "https://example.com" } },
+      { sessionUpdate: "tool_call", toolCallId: "query", name: "search_web", status: "completed", rawInput: { Query: "needle" } },
+    ])
+    expect(parts.filter((p) => p.type === "tool-call").map((p) => [p.toolName, JSON.parse(p.input)])).toEqual([
+      ["grep", { path: "/project", pattern: "needle" }],
+      ["edit", { path: "/project/a.txt", oldString: "old", newString: "" }],
+      ["write", { path: "/project/b.txt", content: "text" }],
+      ["webfetch", { url: "https://example.com" }],
+      ["websearch", { query: "needle" }],
+    ])
+    expect(parts.some((p) => p.type === "reasoning-delta")).toBe(false)
+  })
+
+  test("keeps raw details in reasoning when a recognized tool lacks renderer arguments", async () => {
+    const rawInput = { Path: "/project/a.txt", ReplacementChunks: [{ TargetContent: "old" }] }
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", toolCallId: "edit", name: "edit_file", status: "in_progress", rawInput },
+      { sessionUpdate: "tool_call_update", toolCallId: "edit", status: "failed", rawOutput: { error: "Replacement is missing" } },
+    ])
+    const call = parts.find((p) => p.type === "tool-call")
+    expect(call).toMatchObject({ toolName: "acp_edit_file", providerExecuted: true })
+    expect(JSON.parse(call.input)).toEqual(rawInput)
+    expect(parts.filter((p) => p.type === "reasoning-delta").map((p) => p.delta)).toEqual([
+      `\n[tool] edit_file (failed)\n${JSON.stringify(rawInput, null, 2)}\nReplacement is missing\n`,
+    ])
+  })
+
+  test("formats unknown ACP tools as display-only blocks and keeps media", async () => {
+    const rawOutput = { message: "Rendered", metadata: { dimensions: [800, 600] } }
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", toolCallId: "mcp", name: "editor/render", title: "Render preview", rawInput: ["screen"], rawOutput, status: "completed", content: [
+        { type: "content", content: { type: "text", text: "Rendered" } },
+        { type: "content", content: { type: "image", data: "AQID", mimeType: "image/png" } },
+        { type: "session", sessionId: "child_1" },
+      ] },
+    ])
+
+    const call = parts.find((p) => p.type === "tool-call")
+    expect(call).toMatchObject({ toolName: "acp_editor_render", providerExecuted: true, dynamic: true })
+    expect(JSON.parse(call.input)).toEqual({ description: "Render preview", value: ["screen"] })
+    expect(parts.find((p) => p.type === "tool-result").result).toEqual({ type: "content", value: [
+      { type: "text", text: JSON.stringify(rawOutput, null, 2) },
+      { type: "file", mime: "image/png", uri: "data:image/png;base64,AQID" },
+      { type: "text", text: "ACP session: child_1" },
+    ] })
+    expect(parts.find((p) => p.type === "reasoning-delta").delta).toContain(`"screen"\n]\n${JSON.stringify(rawOutput, null, 2)}\n[image/png]\nACP session: child_1`)
+  })
+
+  test("keeps details for empty writes and ACP child session references", async () => {
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", toolCallId: "empty", name: "write_to_file", status: "completed", content: [
+        { type: "diff", path: "/project/empty.txt", oldText: null, newText: "" },
+      ] },
+      { sessionUpdate: "tool_call", toolCallId: "child", name: "task", status: "completed", title: "Inspect notes", content: [
+        { type: "session", sessionId: "child_1" },
+      ] },
+    ])
+    expect(parts.filter((p) => p.type === "tool-call").map((p) => [p.toolName, JSON.parse(p.input)])).toEqual([
+      ["acp_write_to_file", { path: "/project/empty.txt", content: "" }],
+      ["acp_task", { description: "Inspect notes" }],
+    ])
+    expect(parts.filter((p) => p.type === "reasoning-delta").map((p) => p.delta)).toEqual([
+      expect.stringContaining('"path": "/project/empty.txt"'),
+      expect.stringContaining("ACP session: child_1"),
+    ])
+  })
+
+  test("ignores a relayed tool when ACP supplies its name after the initial update", async () => {
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", toolCallId: "relay", name: "pending_tool", kind: "execute", status: "in_progress" },
+      { sessionUpdate: "tool_call_update", toolCallId: "relay", name: "mcp_oc_execute", status: "in_progress" },
+      { sessionUpdate: "tool_call_update", toolCallId: "relay", status: "completed" },
+    ])
+    expect(parts.some((p) => p.type.startsWith("tool-") || p.type === "reasoning-delta")).toBe(false)
+  })
+
+  test("shows tool activity as reasoning during compaction", async () => {
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", toolCallId: "read", name: "read_file", rawInput: { Path: "/project/a.txt" }, status: "completed" },
+    ], "compaction")
+    expect(parts.some((p) => p.type.startsWith("tool-"))).toBe(false)
+    expect(parts.find((p) => p.type === "reasoning-delta").delta).toContain('[tool] read_file {"path":"/project/a.txt"} (completed)')
+  })
+
+  test("runs compaction without interrupting or replacing the primary ACP session", async () => {
+    const ctx = makeMockCtx()
+    const stored = new Map<string, unknown>()
+    ctx.storage.set = (key: string, value: unknown) => Effect.sync(() => void stored.set(key, value))
+    const primary = Promise.withResolvers<void>()
+    const interrupts: string[] = []
+    let nextProc = 0
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      createProc: ({ onUpdate }) => {
+        const id = `agy-${++nextProc}`
+        return {
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          newSession: async () => ({ sessionId: id }),
+          setModel: async () => {},
+          setMode: async () => {},
+          notifyCancel: () => {},
+          cancel: async () => { interrupts.push(id) },
+          dispose: async () => {},
+          prompt: async (sid: string) => {
+            if (id === "agy-1") await primary.promise
+            onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: id } })
+            return { stopReason: "end_turn" }
+          },
+        } as AcpProcess
+      },
+    })
+    try {
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      const sessionID = "ses-native-summary"
+      await bridge.setCodeMode(sessionID, false)
+      const headers = { "x-opencode-session-id": sessionID }
+      const prompt: LanguageModelV3CallOptions["prompt"] = [{ role: "user", content: [{ type: "text", text: "Check the tool result" }] }]
+      const main = await lm.doStream({ prompt, headers })
+      const auxiliary = await lm.doStream({ prompt, headers: { ...headers, "x-opencode-request-kind": "compaction" } })
+      expect((await readAllParts(auxiliary.stream)).find((p) => p.type === "text-delta").delta).toBe("agy-2")
+      expect(bridge.getState(sessionID)).toMatchObject({ busy: true, acpSessionId: "agy-1" })
+      expect([...stored.values()]).toContain("agy-1")
+      expect([...stored.values()]).not.toContain("agy-2")
+      expect(interrupts).toEqual([])
+      primary.resolve()
+      expect((await readAllParts(main.stream)).find((p) => p.type === "text-delta").delta).toBe("agy-1")
+    } finally {
+      primary.resolve()
+      await bridge.disposeAll()
+    }
+  })
+
+  test("recognizes native names after OpenCode strips provider metadata on a model switch", () => {
+    const id = ACP_NATIVE_TOOL_ID_PREFIX + "edit"
+    const messages = [{ role: "assistant", content: [
+      { type: "tool-call", name: "edit", id, providerExecuted: true, input: { path: "/project/a.txt" } },
+      { type: "tool-result", name: "edit", id, providerExecuted: true, result: { type: "text", value: "Done" } },
+      { type: "tool-result", toolName: "read", providerExecuted: true, providerOptions: { "antigravity-acp": { acp: true } }, result: { type: "text", value: "File text" } },
+      { type: "tool-call", name: "edit", id: "other_edit", providerExecuted: true, input: {} },
+    ] }]
+    sanitizeForNonAcpModel(messages)
+    expect(messages[0].content).toMatchObject([
+      { type: "text", text: expect.stringContaining("[Antigravity tool `edit` result: Done]\n[Antigravity tool `read` result: File text]") },
+      { type: "tool-call", id: "other_edit" },
+    ])
   })
 })
 
@@ -266,7 +552,8 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
       bufferedParts: [],
       partSeq: 0,
       activeNativeTools: new Map(),
-      relayedUpdateIds: new Set(),
+      ignoredNativeToolIds: new Set(),
+      toolDisplay: "blocks",
       pendingMcpCalls: new Map([
         [
           "call-1",
@@ -291,6 +578,7 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
       toolCallId: "native-1",
       name: "run_command",
       status: "in_progress",
+      rawInput: { CommandLine: "pwd" },
     })
 
     const streamReaderPromise = readAllParts(activeStream)
@@ -300,9 +588,9 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
     expect(mcpResult.isError).toBe(true)
     expect(midTurnParts.some((p) => p.type === "error")).toBe(false)
     expect(midTurnParts.find((p) => p.type === "tool-result")).toMatchObject({
-      toolCallId: "native-1",
-      toolName: "acp_run_command",
-      result: { status: "unknown" },
+      toolCallId: ACP_NATIVE_TOOL_ID_PREFIX + "native-1",
+      toolName: "shell",
+      result: "ACP did not report a final status for this tool call.",
       isError: true,
     })
     const midFinish = midTurnParts.find((p) => p.type === "finish")
@@ -2801,6 +3089,7 @@ describe("Antigravity questions via OpenCode's question tool", () => {
   function makeQuestionBridge(
     withQuestionTool = true,
     beforeAsk?: (onUpdate: (sid: string, update: AcpSessionUpdate) => void, sid: string) => void,
+    afterAsk?: (onUpdate: (sid: string, update: AcpSessionUpdate) => void, sid: string) => void,
   ) {
     const responses: any[] = []
     let releasePrompt!: () => void
@@ -2829,6 +3118,7 @@ describe("Antigravity questions via OpenCode's question tool", () => {
                 rawInput: { questions: [{ question: "What is your favorite color?" }] },
               })
             responses.push(await onElicitation!(agyForm))
+            afterAsk?.(onUpdate!, sessionId)
             onUpdate?.(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "ask", status: "completed" })
             onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Thanks" } })
             releasePrompt()
@@ -2853,7 +3143,7 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     const first = await readAllParts((await lm.doStream({ prompt: [user], headers } as any)).stream)
 
     // agy's own open ask_question call is closed so the question can be dispatched.
-    expect(first.find((p) => p.type === "tool-result")).toMatchObject({ toolCallId: "ask", isError: false })
+    expect(first.find((p) => p.type === "tool-result")).toMatchObject({ toolCallId: ACP_NATIVE_TOOL_ID_PREFIX + "ask", isError: false })
     const call = first.find((p) => p.type === "tool-call" && p.toolName === "question")
     expect(JSON.parse(call.input).questions).toHaveLength(3)
     expect(first.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
@@ -2902,10 +3192,10 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     const parts = await readAllParts((await lm.doStream({ prompt: [user], headers } as any)).stream)
     const results = parts.filter((p) => p.type === "tool-result")
     expect(results.map((p) => [p.toolCallId, p.isError])).toEqual([
-      ["ask", false],
-      ["run", false],
+      [ACP_NATIVE_TOOL_ID_PREFIX + "ask", false],
+      [ACP_NATIVE_TOOL_ID_PREFIX + "run", false],
     ])
-    expect(results[1].result).toBe("done")
+    expect(results[1].result).toEqual({ type: "content", value: [{ type: "text", text: "done" }] })
     // The question is dispatched only after the other tool finished.
     const questionIndex = parts.findIndex((p) => p.type === "tool-call" && p.toolName === "question")
     expect(questionIndex).toBeGreaterThan(parts.indexOf(results[1]))
@@ -2950,15 +3240,30 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     // Elicitation arrives before agy's ask_question tool_call update, so only
     // an unrelated running tool is visible. The bridge must not fabricate that
     // tool's result; the question is still asked.
-    const { bridge, lm, headers, user, responses } = makeQuestionBridge(true, (onUpdate, sid) => {
-      onUpdate(sid, { sessionUpdate: "tool_call", toolCallId: "run", name: "run_command", status: "in_progress" })
-    })
+    const { bridge, lm, headers, user, responses } = makeQuestionBridge(
+      true,
+      (onUpdate, sid) => onUpdate(sid, { sessionUpdate: "tool_call", toolCallId: "run", name: "run_command", status: "in_progress", rawInput: { CommandLine: "printf done" } }),
+      (onUpdate, sid) => onUpdate(sid, { sessionUpdate: "tool_call_update", toolCallId: "run", status: "completed", rawOutput: "done" }),
+    )
     const parts = await readAllParts((await lm.doStream({ prompt: [user], headers } as any)).stream)
-    expect(parts.find((p) => p.type === "tool-call" && p.toolName === "question")).toBeDefined()
-    expect(parts.find((p) => p.type === "tool-result" && p.toolCallId === "run")).toBeUndefined()
+    const question = parts.find((p) => p.type === "tool-call" && p.toolName === "question")
+    expect(question).toBeDefined()
+    expect(parts.some((p) => p.id === ACP_NATIVE_TOOL_ID_PREFIX + "run" || p.toolCallId === ACP_NATIVE_TOOL_ID_PREFIX + "run")).toBe(false)
+    const output = 'User has answered your questions: "What is your favorite color?"="Red", "Which pets?"="Unanswered", "Anything else?"="Unanswered". You can now continue with the user\'s answers in mind.'
+    const { stream } = await lm.doStream({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "Ask me" }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: question.toolCallId, toolName: "question", output: { type: "text", value: output } }] },
+      ],
+      headers,
+    })
+    const resumed = await readAllParts(stream)
+    expect(resumed.filter((p) => p.toolCallId === ACP_NATIVE_TOOL_ID_PREFIX + "run")).toMatchObject([
+      { type: "tool-call", toolName: "shell" },
+      { type: "tool-result", result: { type: "content", value: [{ type: "text", text: "done" }] }, isError: false },
+    ])
+    expect(responses).toEqual([{ action: "accept", content: { q1: "2" } }])
     await bridge.disposeAll()
-    // Never answered: the elicitation is cancelled, not invented.
-    expect(responses).toEqual([{ action: "cancel" }])
   })
 
   test("parses answers when a question title contains quotes", async () => {

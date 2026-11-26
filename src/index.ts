@@ -79,7 +79,7 @@ export default Plugin.define({
         editor.add({
           info: {
             id: ACP_PROVIDER_ID as any,
-            name: "Antigravity (ACP)",
+            name: "Antigravity",
             activation: "enabled",
             package: "aisdk:antigravity-acp",
           } as any,
@@ -139,6 +139,16 @@ export default Plugin.define({
         }),
       )
 
+      yield* ctx.session.hook("compaction", (input) => Effect.sync(() => {
+        if (input.model.providerID === ACP_PROVIDER_ID) sanitizeForAcpModel(input.messages)
+        else sanitizeForNonAcpModel(input.messages)
+      }))
+
+      yield* ctx.session.hook("generate", (input) => Effect.sync(() => {
+        if (input.model.providerID === ACP_PROVIDER_ID) sanitizeForAcpModel(input.messages)
+        else sanitizeForNonAcpModel(input.messages)
+      }))
+
       // Pass exact sessionID, request kind, and selected variant into LanguageModelV3.doStream via headers
       yield* ctx.session.hook(
         "model.request",
@@ -157,11 +167,14 @@ export default Plugin.define({
         "title",
         (input) =>
           Effect.sync(() => {
+            if (input.model.providerID !== ACP_PROVIDER_ID) {
+              sanitizeForNonAcpModel(input.messages)
+              return
+            }
             if (input.result) return
             const derived = summarizeTitleFromMessages(input.messages as any[])
             if (derived) input.result = derived
           }),
-        { providerID: ACP_PROVIDER_ID as any },
       )
 
       yield* ctx.rpc.register(AcpRpc, {
