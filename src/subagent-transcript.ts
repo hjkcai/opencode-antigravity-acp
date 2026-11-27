@@ -2,7 +2,7 @@ import type { LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/pr
 import { constants } from "node:fs"
 import { open, readdir, realpath, type FileHandle } from "node:fs/promises"
 import { setTimeout as delay } from "node:timers/promises"
-import { nativeToolDisplay, nativeToolOutput } from "./native-tool-display.js"
+import { mcpToolDetails, nativeToolDisplay, nativeToolOutput } from "./native-tool-display.js"
 import { ACP_NATIVE_TOOL_ID_PREFIX, ACP_PROVIDER_ID } from "./history-sanitizer.js"
 
 const NATIVE_SESSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
@@ -139,7 +139,7 @@ export function subagentTranscriptStream(brain: string, source: SubagentSource, 
 
 async function* followTranscript(brain: string, source: SubagentSource, signal: AbortSignal, replay?: SubagentReplay): AsyncGenerator<LanguageModelV3StreamPart> {
   yield { type: "stream-start", warnings: [] }
-  const openedTools = new Map<string, string>()
+  const openedTools = new Map<string, ReturnType<typeof nativeToolDisplay>>()
   let root: FileHandle | undefined
   let finishReason = "acp_subagent_transcript"
   try {
@@ -197,7 +197,7 @@ async function* followTranscript(brain: string, source: SubagentSource, signal: 
   } finally {
     await root?.close().catch(() => {})
   }
-  for (const [toolCallId, toolName] of openedTools) {
+  for (const [toolCallId, { name: toolName }] of openedTools) {
     yield { type: "tool-result", toolCallId, toolName, result: "Antigravity did not record a final result for this tool call.", isError: true }
   }
   yield { type: "finish", finishReason: { unified: "stop", raw: finishReason }, usage: EMPTY_USAGE }
@@ -284,20 +284,14 @@ async function waitForChild(root: FileHandle, source: SubagentSource, signal: Ab
   } while (Date.now() < deadline)
 }
 
-function* projectSteps(steps: readonly Step[], published: Set<number>, opened: Map<string, string>, finishedTasks: ReadonlyMap<number, TaskResult>, replay?: SubagentReplay): Generator<LanguageModelV3StreamPart> {
+function* projectSteps(steps: readonly Step[], published: Set<number>, opened: Map<string, ReturnType<typeof nativeToolDisplay>>, finishedTasks: ReadonlyMap<number, TaskResult>, replay?: SubagentReplay): Generator<LanguageModelV3StreamPart> {
   for (let position = 0; position < steps.length; position++) {
     const step = steps[position]
     if (step.type !== "PLANNER_RESPONSE" || step.status !== "DONE") continue
     const first = !published.has(step.index)
     if (first) {
       published.add(step.index)
-      if (step.thinking && replay?.text.get(`thinking_${step.index}`) !== step.thinking) {
-        const id = `thinking_${step.index}`
-        const previous = replay?.text.get(id) ?? ""
-        yield { type: "reasoning-start", id }
-        yield { type: "reasoning-delta", id, delta: step.thinking.startsWith(previous) ? step.thinking.slice(previous.length) : step.thinking }
-        yield { type: "reasoning-end", id }
-      }
+      if (step.thinking) yield* reasoningParts(`thinking_${step.index}`, step.thinking, replay?.text)
       if (step.text) yield* textParts(`text_${step.index}`, step.text, replay?.text.get(`text_${step.index}`))
     }
     // agy 将当前响应的工具结果按调用顺序写入后续 GENERIC 步骤。
@@ -313,18 +307,29 @@ function* projectSteps(steps: readonly Step[], published: Set<number>, opened: M
       const update = { sessionUpdate: "tool_call", name: tool.name, rawInput: tool.args, status: failed ? "failed" : done ? "completed" : "in_progress" }
       if (first) {
         const display = nativeToolDisplay(update)
-        opened.set(id, display.name)
+        opened.set(id, display)
         yield { type: "tool-call", toolCallId: id, toolName: display.name, input: JSON.stringify(display.input), providerExecuted: true, dynamic: true }
       }
-      const name = opened.get(id)
-      if (name && (failed || done)) {
+      const display = opened.get(id)
+      if (display && (failed || done)) {
         opened.delete(id)
+        const { name } = display
         const output = nativeToolOutput({ ...update, rawOutput: finished?.text ?? result?.error ?? result?.text }, name, failed)
         // 工具只回放记录，OpenCode 不会再次执行。
+        const details = mcpToolDetails(display, output, failed)
+        if (details) yield* reasoningParts(`${id}_details`, details, replay?.text)
         yield { type: "tool-result", toolCallId: id, toolName: name, result: output, isError: failed, providerMetadata: { [ACP_PROVIDER_ID]: { acpTranscriptToolFinal: true } } }
       }
     }
   }
+}
+
+function* reasoningParts(id: string, text: string, replay?: SubagentReplay["text"]): Generator<LanguageModelV3StreamPart> {
+  const previous = replay?.get(id) ?? ""
+  if (text === previous) return
+  yield { type: "reasoning-start", id }
+  yield { type: "reasoning-delta", id, delta: text.startsWith(previous) ? text.slice(previous.length) : text }
+  yield { type: "reasoning-end", id }
 }
 
 function transcriptEnding(steps: readonly Step[], toolsRunning: boolean, parent: string, child: string): { at: number; id?: string; text?: string } | undefined {

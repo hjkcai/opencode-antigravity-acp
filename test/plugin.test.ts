@@ -1096,6 +1096,34 @@ describe("SessionBridgeManager native ACP tool results", () => {
     expect(parts.find((p) => p.type === "reasoning-delta").delta).toContain(`"screen"\n]\n${JSON.stringify(rawOutput, null, 2)}\n[image/png]\nACP session: child_1`)
   })
 
+  test("shows the actual MCP tool name and keeps arguments and results in foldable details", async () => {
+    const rawInput = { ServerName: "gongfeng", ToolName: "create_merge_request", Arguments: { target_branch: "main" } }
+    const rawOutput = { message: "Created", metadata: { number: 7 } }
+    const error = "Denied\n```\n</details>\nA literal closing tag"
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", toolCallId: "create", name: "call_mcp_tool", status: "in_progress" },
+      { sessionUpdate: "tool_call_update", toolCallId: "create", status: "completed", rawOutput },
+      { sessionUpdate: "tool_call_update", toolCallId: "create", rawInput },
+      { sessionUpdate: "tool_call", toolCallId: "denied", name: "call_mcp_tool", status: "failed", args: { ...rawInput, ToolName: "update_merge_request" }, rawOutput: error },
+      { sessionUpdate: "tool_call", toolCallId: "unknown", name: "call_mcp_tool", status: "completed", rawInput: { ToolName: "unknown" } },
+    ])
+
+    const calls = parts.filter((part) => part.type === "tool-call")
+    expect(calls.map((part) => part.toolName)).toEqual(["gongfeng.create_merge_request", "gongfeng.update_merge_request", "acp_call_mcp_tool"])
+    expect(calls[0]).toMatchObject({ providerExecuted: true, dynamic: true, input: JSON.stringify(rawInput) })
+    const results = parts.filter((part) => part.type === "tool-result")
+    expect(results.map((part) => [part.toolCallId, part.toolName])).toEqual(calls.map((part) => [part.toolCallId, part.toolName]))
+    expect(results[0].result).toEqual({ type: "content", value: [{ type: "text", text: JSON.stringify(rawOutput, null, 2) }] })
+    expect(results[1]).toMatchObject({ isError: true, result: error })
+
+    const details = parts.filter((part) => part.type === "reasoning-delta").map((part) => part.delta)
+    expect(details[0]).toContain("<summary>gongfeng.create_merge_request (completed)</summary>")
+    expect(details[0]).toContain(`\`\`\`json\n${JSON.stringify(rawInput.Arguments, null, 2)}\n\`\`\``)
+    expect(details[0]).toContain(`\`\`\`text\n${JSON.stringify(rawOutput, null, 2)}\n\`\`\``)
+    expect(details[1]).toContain("<summary>gongfeng.update_merge_request (failed)</summary>")
+    expect(details[1]).toContain(`\`\`\`\`text\n${error}\n\`\`\`\``)
+  })
+
   test("keeps details for empty writes and ACP child session references", async () => {
     const parts = await streamToolUpdates([
       { sessionUpdate: "tool_call", toolCallId: "empty", name: "write_to_file", status: "completed", content: [
