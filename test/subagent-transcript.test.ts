@@ -170,11 +170,11 @@ test.skipIf(process.platform !== "linux")("replays MCP arguments and output in t
       { step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", content: "Checked" },
     ])
     const parts = await Array.fromAsync(subagentTranscriptStream(brain, { parentID: PARENT, callID, launches: subagentLaunches(LAUNCH), index: 0 }, new AbortController().signal))
-    const toolName = "gongfeng.get_commit_combined_status"
-    expect(parts.find((part) => part.type === "tool-call")).toMatchObject({ toolName, providerExecuted: true })
-    expect(parts.find((part) => part.type === "tool-result")).toMatchObject({ toolName, isError: false })
+    const qualifiedName = "gongfeng.get_commit_combined_status"
+    expect(parts.find((part) => part.type === "tool-call")).toMatchObject({ toolName: "MCP", input: JSON.stringify({ Name: qualifiedName }), providerExecuted: true })
+    expect(parts.find((part) => part.type === "tool-result")).toMatchObject({ toolName: "MCP", isError: false })
     const details = parts.find((part) => part.type === "reasoning-delta")?.delta
-    expect(details).toContain(`<summary>${toolName} (completed)</summary>`)
+    expect(details).toContain(`<summary>${qualifiedName} (completed)</summary>`)
     expect(details).toContain('"ref": "main"')
     expect(details).toContain("Status is green")
   } finally {
