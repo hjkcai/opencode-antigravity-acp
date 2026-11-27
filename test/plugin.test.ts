@@ -3973,8 +3973,8 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     if (withNotice) ctx.session.synthetic = () => Effect.promise(() => boundary.promise)
     const first = await readAllParts((await lm.doStream({ prompt: [user], headers } as any)).stream)
 
-    // agy's own open ask_question call is closed so the question can be dispatched.
-    expect(first.find((p) => p.type === "tool-result")).toMatchObject({ toolCallId: ACP_NATIVE_TOOL_ID_PREFIX + "ask", isError: false })
+    // agy's own open ask_question call is hidden so only OpenCode's question tool is shown.
+    expect(first.some((p) => p.toolCallId === ACP_NATIVE_TOOL_ID_PREFIX + "ask")).toBe(false)
     const call = first.find((p) => p.type === "tool-call" && p.toolName === "question")
     expect(JSON.parse(call.input).questions).toHaveLength(3)
     expect(first.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
@@ -4023,15 +4023,15 @@ describe("Antigravity questions via OpenCode's question tool", () => {
       }, 100)
     })
     const parts = await readAllParts((await lm.doStream({ prompt: [user], headers } as any)).stream)
+    expect(parts.some((p) => p.toolCallId === ACP_NATIVE_TOOL_ID_PREFIX + "ask")).toBe(false)
     const results = parts.filter((p) => p.type === "tool-result")
     expect(results.map((p) => [p.toolCallId, p.isError])).toEqual([
-      [ACP_NATIVE_TOOL_ID_PREFIX + "ask", false],
       [ACP_NATIVE_TOOL_ID_PREFIX + "run", false],
     ])
-    expect(results[1].result).toEqual({ type: "content", value: [{ type: "text", text: "done" }] })
+    expect(results[0].result).toEqual({ type: "content", value: [{ type: "text", text: "done" }] })
     // The question is dispatched only after the other tool finished.
     const questionIndex = parts.findIndex((p) => p.type === "tool-call" && p.toolName === "question")
-    expect(questionIndex).toBeGreaterThan(parts.indexOf(results[1]))
+    expect(questionIndex).toBeGreaterThan(parts.indexOf(results[0]))
     await bridge.handleInterrupt("ses-question")
     await bridge.disposeAll()
   })
