@@ -2,7 +2,7 @@ import type { LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/pr
 import { constants } from "node:fs"
 import { open, readdir, realpath, type FileHandle } from "node:fs/promises"
 import { setTimeout as delay } from "node:timers/promises"
-import { mcpToolDetails, nativeToolDisplay, nativeToolOutput } from "./native-tool-display.js"
+import { nativeToolDetails, nativeToolDisplay, nativeToolOutput } from "./native-tool-display.js"
 import { ACP_NATIVE_TOOL_ID_PREFIX, ACP_PROVIDER_ID } from "./history-sanitizer.js"
 
 const NATIVE_SESSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
@@ -316,8 +316,9 @@ function* projectSteps(steps: readonly Step[], published: Set<number>, opened: M
         const { name } = display
         const output = nativeToolOutput({ ...update, rawOutput: finished?.text ?? result?.error ?? result?.text }, name, failed)
         // 工具只回放记录，OpenCode 不会再次执行。
-        const details = mcpToolDetails(display, output, failed)
-        if (details) yield* reasoningParts(`${id}_details`, details, replay?.text)
+        if (display.mcp || name.startsWith("acp_")) {
+          yield* reasoningParts(`${id}_details`, nativeToolDetails(update, display, output, failed), replay?.text)
+        }
         yield { type: "tool-result", toolCallId: id, toolName: name, result: output, isError: failed, providerMetadata: { [ACP_PROVIDER_ID]: { acpTranscriptToolFinal: true } } }
       }
     }

@@ -1011,9 +1011,12 @@ describe("SessionBridgeManager native ACP tool results", () => {
     const call = parts.find((p) => p.type === "tool-call")
     expect(call).toMatchObject({ toolName: "acp_edit_file", providerExecuted: true })
     expect(JSON.parse(call.input)).toEqual(rawInput)
-    expect(parts.filter((p) => p.type === "reasoning-delta").map((p) => p.delta)).toEqual([
-      `\n[tool] edit_file (failed)\n${JSON.stringify(rawInput, null, 2)}\nReplacement is missing\n`,
-    ])
+    const details = parts.filter((p) => p.type === "reasoning-delta").map((p) => p.delta)
+    expect(details).toHaveLength(1)
+    expect(details[0]).toContain("<details>\n<summary>edit_file (failed)</summary>")
+    expect(details[0]).toContain(`**Arguments**\n\n\`\`\`json\n${JSON.stringify(rawInput, null, 2)}\n\`\`\``)
+    expect(details[0]).toContain("**Error**\n\n```text\nReplacement is missing\n```")
+    expect(details[0]).toContain("</details>")
   })
 
   test("publishes complete agy step lists as native Todo updates", async () => {
@@ -1078,7 +1081,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
   test("formats unknown ACP tools as display-only blocks and keeps media", async () => {
     const rawOutput = { message: "Rendered", metadata: { dimensions: [800, 600] } }
     const parts = await streamToolUpdates([
-      { sessionUpdate: "tool_call", toolCallId: "mcp", name: "editor/render", title: "Render preview", rawInput: ["screen"], rawOutput, status: "completed", content: [
+      { sessionUpdate: "tool_call", toolCallId: "mcp", name: "editor/render", title: "Render <preview> & check", rawInput: ["screen"], rawOutput, status: "completed", content: [
         { type: "content", content: { type: "text", text: "Rendered" } },
         { type: "content", content: { type: "image", data: "AQID", mimeType: "image/png" } },
         { type: "session", sessionId: "child_1" },
@@ -1087,13 +1090,16 @@ describe("SessionBridgeManager native ACP tool results", () => {
 
     const call = parts.find((p) => p.type === "tool-call")
     expect(call).toMatchObject({ toolName: "acp_editor_render", providerExecuted: true, dynamic: true })
-    expect(JSON.parse(call.input)).toEqual({ description: "Render preview", value: ["screen"] })
+    expect(JSON.parse(call.input)).toEqual({ description: "Render <preview> & check", value: ["screen"] })
     expect(parts.find((p) => p.type === "tool-result").result).toEqual({ type: "content", value: [
       { type: "text", text: JSON.stringify(rawOutput, null, 2) },
       { type: "file", mime: "image/png", uri: "data:image/png;base64,AQID" },
       { type: "text", text: "ACP session: child_1" },
     ] })
-    expect(parts.find((p) => p.type === "reasoning-delta").delta).toContain(`"screen"\n]\n${JSON.stringify(rawOutput, null, 2)}\n[image/png]\nACP session: child_1`)
+    const details = parts.find((p) => p.type === "reasoning-delta").delta
+    expect(details).toContain("<summary>Render &lt;preview&gt; &amp; check (completed)</summary>")
+    expect(details).toContain(`**Arguments**\n\n\`\`\`json\n${JSON.stringify(["screen"], null, 2)}\n\`\`\``)
+    expect(details).toContain(`**Result**\n\n\`\`\`text\n${JSON.stringify(rawOutput, null, 2)}\n[image/png]\nACP session: child_1\n\`\`\``)
   })
 
   test("shows MCP with a single Name field and keeps arguments and results in foldable details", async () => {
@@ -1139,10 +1145,13 @@ describe("SessionBridgeManager native ACP tool results", () => {
       ["acp_write_to_file", { path: "/project/empty.txt", content: "" }],
       ["acp_task", { description: "Inspect notes" }],
     ])
-    expect(parts.filter((p) => p.type === "reasoning-delta").map((p) => p.delta)).toEqual([
-      expect.stringContaining('"path": "/project/empty.txt"'),
-      expect.stringContaining("ACP session: child_1"),
-    ])
+    const details = parts.filter((p) => p.type === "reasoning-delta").map((p) => p.delta)
+    expect(details).toHaveLength(2)
+    expect(details[0]).toContain("<summary>write_to_file (completed)</summary>")
+    expect(details[0]).toContain('"path": "/project/empty.txt"')
+    expect(details[0]).not.toContain("**Result**")
+    expect(details[1]).toContain("<summary>Inspect notes (completed)</summary>")
+    expect(details[1]).toContain("**Result**\n\n```text\nACP session: child_1\n```")
   })
 
   test("ignores a relayed tool when ACP supplies its name after the initial update", async () => {
@@ -1159,7 +1168,10 @@ describe("SessionBridgeManager native ACP tool results", () => {
       { sessionUpdate: "tool_call", toolCallId: "read", name: "read_file", rawInput: { Path: "/project/a.txt" }, status: "completed" },
     ], "compaction")
     expect(parts.some((p) => p.type.startsWith("tool-"))).toBe(false)
-    expect(parts.find((p) => p.type === "reasoning-delta").delta).toContain('[tool] read_file {"path":"/project/a.txt"} (completed)')
+    const details = parts.find((p) => p.type === "reasoning-delta").delta
+    expect(details).toContain("<details>\n<summary>read_file (completed)</summary>")
+    expect(details).toContain('**Arguments**\n\n```json\n{\n  "path": "/project/a.txt"\n}\n```')
+    expect(details).not.toContain("**Result**")
   })
 
   test("runs compaction without interrupting or replacing the primary ACP session", async () => {

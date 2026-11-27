@@ -30,7 +30,7 @@ import {
   isSyntheticRestartAfterError,
 } from "./history-sanitizer.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
-import { ACP_MCP_CALL, mcpToolDetails, mergeToolUpdate, nativeEditInput, nativeToolDiffs, nativeToolDisplay, nativeToolOutput, nativeToolResultText } from "./native-tool-display.js"
+import { ACP_MCP_CALL, mergeToolUpdate, nativeEditInput, nativeToolDetails, nativeToolDiffs, nativeToolDisplay, nativeToolOutput } from "./native-tool-display.js"
 import { readAcpUserInputs, STEER_BOUNDARY_SOURCE, type AcpUserInput } from "./steering.js"
 import { ACP_SUBAGENT_NOTICE_OPTION, ACP_SUBAGENT_RUN_OPTION, isAcpSubagentSession, SubagentSessions } from "./subagent-sessions.js"
 import { isNativeSubagentParent, subagentLaunches, subagentMessage } from "./subagent-transcript.js"
@@ -2526,8 +2526,7 @@ export class SessionBridgeManager {
     const { name, input, usesDiff } = display
     const result = nativeToolOutput(message ? { ...update, content: undefined, rawOutput: message } : update, name, isError)
     if (turn.toolDisplay === "reasoning") {
-      const args = JSON.stringify(input).slice(0, 400)
-      this.emitReasoning(turn, `\n[tool] ${update.title ?? update.name ?? name} ${args} (${isError ? "failed" : "completed"})${this.nativeToolDetails(update, result).slice(0, 601)}\n`)
+      this.emitReasoning(turn, nativeToolDetails(update, display, result, isError))
       return
     }
 
@@ -2551,20 +2550,9 @@ export class SessionBridgeManager {
     }
 
     // OpenCode 的通用工具行只显示部分参数，完整详情放在思考块里。
-    const mcpDetails = mcpToolDetails(display, result, isError)
-    if (mcpDetails) {
-      this.emitReasoning(turn, mcpDetails)
-    } else if (name.startsWith("acp_") && (!message || isError)) {
-      const rawInput = update.rawInput ?? (usesDiff ? input : undefined)
-      const args = rawInput === undefined ? "" : `\n${JSON.stringify(rawInput, null, 2)}`
-      const details = this.nativeToolDetails(update, result)
-      this.emitReasoning(turn, `\n[tool] ${update.title ?? update.name ?? name} (${isError ? "failed" : "completed"})${args}${details}\n`)
+    if (display.mcp || (name.startsWith("acp_") && (!message || isError))) {
+      this.emitReasoning(turn, nativeToolDetails(update, display, result, isError))
     }
-  }
-
-  private nativeToolDetails(update: AcpSessionUpdate, result: ReturnType<typeof nativeToolOutput>): string {
-    const output = nativeToolResultText(result)
-    return output && output !== (update.title ?? "Completed") ? `\n${output}` : ""
   }
 
   /** Closes agy's ask_question call; the OpenCode question part shows the answer. */
