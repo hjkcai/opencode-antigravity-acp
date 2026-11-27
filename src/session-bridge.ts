@@ -2160,23 +2160,19 @@ export class SessionBridgeManager {
     const unsent = [...turn.pendingMcpCalls.values()].filter((c) => !c.emittedToOpenCode)
     if (unsent.length === 0) return
 
-    // agy's own ask_question call stays open until it is answered, so close
-    // just that call here (only when it was positively identified); its later
-    // updates are ignored. Text blocks close before the tool-result, matching
-    // the rest of this file's ordering.
+    // agy's own ask_question call stays open until it is answered, so drop
+    // just that call here (only when it was positively identified) and ignore
+    // its later updates so only OpenCode's native question tool is shown.
     const settleIds = new Set<string>()
     for (const call of unsent) {
       if (call.nativeToolCallId) settleIds.add(call.nativeToolCallId)
     }
     const bypass = unsent.some((c) => c.bypassNativeTools)
-    if (settleIds.size > 0) {
-      this.closeOpenBlocks(turn)
-      for (const id of settleIds) this.settleNativeToolForUserInput(turn, id)
-    }
+    for (const id of settleIds) this.settleNativeToolForUserInput(turn, id)
     // Remaining open native tools block the normal flush. A question with no
     // identifiable native call may still ask the user, so it is not dropped.
     if (!bypass && [...turn.activeNativeTools.values()].some((tool) => !NATIVE_TOOL_FINAL_STATUS.has(tool.status ?? ""))) return
-    if (settleIds.size === 0) this.closeOpenBlocks(turn)
+    this.closeOpenBlocks(turn)
 
     for (const call of unsent) {
       call.emittedToOpenCode = true
@@ -2555,10 +2551,10 @@ export class SessionBridgeManager {
     }
   }
 
-  /** Closes agy's ask_question call; the OpenCode question part shows the answer. */
+  /** Hides agy's ask_question call; OpenCode's native question tool replaces it. */
   private settleNativeToolForUserInput(turn: ActiveTurn, id: string): void {
-    const tool = turn.activeNativeTools.get(id)
-    if (tool) this.finishNativeTool(turn, id, tool, false, "Asked the user with OpenCode's question tool.")
+    turn.activeNativeTools.delete(id)
+    turn.ignoredNativeToolIds.add(id)
   }
 
   private finishPendingNativeTools(turn: ActiveTurn): void {
