@@ -1,6 +1,9 @@
 import { posix } from "node:path"
 import type { AcpSessionUpdate } from "./acp-client.js"
 
+export const ACP_MCP_CALL = "call_mcp_tool"
+const MCP_NAME = /^[a-zA-Z0-9_.-]+$/
+
 const TOOL_ALIASES = {
   read: "read", read_file: "read", view_file: "read", view_file_outline: "read",
   write: "write", write_file: "write", write_to_file: "write", create_file: "write",
@@ -41,6 +44,7 @@ interface AcpDiff {
 
 type DisplayContent = { type: "text"; text: string } | { type: "file"; uri: string; mime: string; name?: string }
 type DisplayResult = string | { type: "content"; value: DisplayContent[] }
+type ToolDisplay = { name: string; input: Record<string, unknown>; usesDiff?: boolean; mcp?: true }
 
 export function mergeToolUpdate(previous: AcpSessionUpdate | undefined, update: AcpSessionUpdate): AcpSessionUpdate {
   const rawInput = update.rawInput === undefined ? update.args : update.rawInput
@@ -59,14 +63,24 @@ export function mergeToolUpdate(previous: AcpSessionUpdate | undefined, update: 
   }
 }
 
-export function nativeToolDisplay(update: AcpSessionUpdate, diff?: AcpDiff): { name: string; input: Record<string, unknown>; usesDiff?: boolean } {
-  const name = update.name?.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().replace(/[^a-z0-9_]+/g, "_")
+export function nativeToolDisplay(update: AcpSessionUpdate, diff?: AcpDiff): ToolDisplay {
+  const name = normalizedToolName(update.name)
+  const raw = update.rawInput ?? update.args
+  if (name === ACP_MCP_CALL) {
+    const input = record(raw)
+    const server = text(input, "ServerName")?.trim()
+    const tool = text(input, "ToolName")?.trim()
+    if (server && tool && MCP_NAME.test(server) && MCP_NAME.test(tool)) {
+      const qualifiedName = `${server}.${tool}`
+      return { name: qualifiedName, input, mcp: true }
+    }
+  }
+
   const kind = update.kind?.toLowerCase()
   const named = ownValue(TOOL_ALIASES, name)
   const candidates: readonly NativeTool[] = named === "websearch"
     ? [named, "webfetch"]
     : named ? [named] : ownValue(KIND_TO_TOOLS, kind) ?? []
-  const raw = update.rawInput ?? update.args
   let emptyWrite: Record<string, unknown> | undefined
   let usesDiff = false
   for (const candidate of candidates) {
@@ -125,7 +139,7 @@ export function nativeToolOutput(update: AcpSessionUpdate, name: string, isError
   const plan = /^acp_(create|write)_plan$/.test(name) ? text(args, "plan", "Plan", "content", "Content") : undefined
   const todos = name === "acp_todowrite" ? formatTodos(args.todos ?? args.Todos) : undefined
   const steps = name === "todowrite" ? rawJson(args.steps) : undefined
-  if (name.startsWith("acp_")) {
+  if (name.startsWith("acp_") || normalizedToolName(update.name) === ACP_MCP_CALL) {
     const onlyText = rawText !== undefined && Object.keys(output).length === 1
     appendText(content, typeof raw === "string" || onlyText ? rawText : rawJson(raw))
   } else {
@@ -154,8 +168,35 @@ export function nativeToolOutput(update: AcpSessionUpdate, name: string, isError
   return { type: "content", value: content.length ? content : [{ type: "text", text: update.title ?? "Completed" }] }
 }
 
+export function nativeToolResultText(result: DisplayResult): string {
+  return typeof result === "string" ? result : result.value.map((item) => item.type === "text" ? item.text : `[${item.name ?? item.mime}]`).join("\n")
+}
+
+export function mcpToolDetails(display: ToolDisplay, result: DisplayResult, isError: boolean): string | undefined {
+  if (!display.mcp) return
+
+  const args = Object.entries(display.input).find(([key]) => normalizeField(key) === "arguments")?.[1]
+  const output = nativeToolResultText(result)
+  const sections = [`<details>\n<summary>${display.name} (${isError ? "failed" : "completed"})</summary>`]
+  if (args !== undefined) sections.push(`**Arguments**\n\n${fencedCode(JSON.stringify(args, null, 2), "json")}`)
+  if (output) sections.push(`**${isError ? "Error" : "Result"}**\n\n${fencedCode(output, "text")}`)
+  sections.push("</details>")
+  return `\n\n${sections.join("\n\n")}\n\n`
+}
+
 export function nativeEditInput(diff: AcpDiff): Record<string, unknown> {
   return { path: diff.path, oldString: diff.oldText ?? "", newString: diff.newText ?? "" }
+}
+
+function normalizedToolName(name: string | undefined): string | undefined {
+  return name?.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().replace(/[^a-z0-9_]+/g, "_")
+}
+
+function fencedCode(value: string, language: string): string {
+  let length = 3
+  for (const [run] of value.matchAll(/`{3,}/g)) length = Math.max(length, run.length + 1)
+  const fence = "`".repeat(length)
+  return `${fence}${language}\n${value}\n${fence}`
 }
 
 function loadedSkillId(update: AcpSessionUpdate, input: Record<string, unknown>): string | undefined {

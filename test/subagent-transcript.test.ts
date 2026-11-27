@@ -150,6 +150,38 @@ test.skipIf(process.platform !== "linux")("closes pending tools and retains an A
   }
 })
 
+test.skipIf(process.platform !== "linux")("replays MCP arguments and output in the subagent's reasoning", async () => {
+  const brain = await mkdtemp(join(tmpdir(), "agy-subagent-mcp-"))
+  const callID = "call_mcp"
+  const args = { ServerName: "gongfeng", ToolName: "get_commit_combined_status", Arguments: { ref: "main" } }
+  try {
+    const childData = join(brain, CHILD, ".system_generated")
+    await writeJson(join(brain, PARENT, ".system_generated", "subagents", `${CHILD}.json`), {
+      conversationId: CHILD,
+      subagentDescriptor: { role: LAUNCH.Role, typeName: LAUNCH.TypeName },
+    })
+    await writeJson(join(childData, "messages", MAIL), {
+      sender: PARENT, recipient: CHILD, content: LAUNCH.Prompt,
+      sourceMetadata: { tool: { conversationId: PARENT, toolCall: { name: "invoke_subagent", id: callID } } },
+    })
+    await writeSteps(join(childData, "logs", "transcript.jsonl"), [
+      { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "call_mcp_tool", args }] },
+      { step_index: 2, type: "GENERIC", status: "DONE", content: "Status is green" },
+      { step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", content: "Checked" },
+    ])
+    const parts = await Array.fromAsync(subagentTranscriptStream(brain, { parentID: PARENT, callID, launches: subagentLaunches(LAUNCH), index: 0 }, new AbortController().signal))
+    const toolName = "gongfeng.get_commit_combined_status"
+    expect(parts.find((part) => part.type === "tool-call")).toMatchObject({ toolName, providerExecuted: true })
+    expect(parts.find((part) => part.type === "tool-result")).toMatchObject({ toolName, isError: false })
+    const details = parts.find((part) => part.type === "reasoning-delta")?.delta
+    expect(details).toContain(`<summary>${toolName} (completed)</summary>`)
+    expect(details).toContain('"ref": "main"')
+    expect(details).toContain("Status is green")
+  } finally {
+    await rm(brain, { recursive: true })
+  }
+})
+
 async function writeJson(path: string, value: unknown): Promise<void> {
   await mkdir(dirname(path), { recursive: true })
   await writeFile(path, JSON.stringify(value))

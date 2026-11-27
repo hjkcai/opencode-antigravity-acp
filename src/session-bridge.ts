@@ -30,7 +30,7 @@ import {
   isSyntheticRestartAfterError,
 } from "./history-sanitizer.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
-import { mergeToolUpdate, nativeEditInput, nativeToolDiffs, nativeToolDisplay, nativeToolOutput } from "./native-tool-display.js"
+import { ACP_MCP_CALL, mcpToolDetails, mergeToolUpdate, nativeEditInput, nativeToolDiffs, nativeToolDisplay, nativeToolOutput, nativeToolResultText } from "./native-tool-display.js"
 import { readAcpUserInputs, STEER_BOUNDARY_SOURCE, type AcpUserInput } from "./steering.js"
 import { ACP_SUBAGENT_NOTICE_OPTION, ACP_SUBAGENT_RUN_OPTION, isAcpSubagentSession, SubagentSessions } from "./subagent-sessions.js"
 import { isNativeSubagentParent, subagentLaunches, subagentMessage } from "./subagent-transcript.js"
@@ -2456,10 +2456,10 @@ export class SessionBridgeManager {
     const snapshot = mergeToolUpdate(previous, update)
     turn.activeNativeTools.set(id, snapshot)
     if (!NATIVE_TOOL_FINAL_STATUS.has(snapshot.status ?? "")) return
-    // 清单和子代理的参数可能晚于完成状态，留到后续更新或回合结束时渲染。
+    // ACP 有时先发完成状态，再发送展示所需的参数。
     const awaitingInput = snapshot.status === "completed" && (
       (snapshot.name === "update_steps" && nativeToolDisplay(snapshot).name !== "todowrite") ||
-      (["invoke_subagent", "send_message"].includes(snapshot.name ?? "") && snapshot.rawInput == null)
+      (["invoke_subagent", "send_message", ACP_MCP_CALL].includes(snapshot.name ?? "") && snapshot.rawInput == null)
     )
     if (!awaitingInput && !this.linkSubagentCards(s, turn, id, snapshot)) this.finishNativeTool(turn, id, snapshot, snapshot.status !== "completed")
     if (turn.pendingMcpCalls.size > 0) this.tryFlushToolCalls(s, turn)
@@ -2522,7 +2522,8 @@ export class SessionBridgeManager {
     turn.activeNativeTools.delete(id)
     turn.ignoredNativeToolIds.add(id)
     const diffs = nativeToolDiffs(update)
-    const { name, input, usesDiff } = nativeToolDisplay(update, diffs[0])
+    const display = nativeToolDisplay(update, diffs[0])
+    const { name, input, usesDiff } = display
     const result = nativeToolOutput(message ? { ...update, content: undefined, rawOutput: message } : update, name, isError)
     if (turn.toolDisplay === "reasoning") {
       const args = JSON.stringify(input).slice(0, 400)
@@ -2549,8 +2550,11 @@ export class SessionBridgeManager {
       })
     }
 
-    // OpenCode's generic block only renders a few scalar parameters.
-    if (name.startsWith("acp_") && (!message || isError)) {
+    // OpenCode 的通用工具行只显示部分参数，完整详情放在思考块里。
+    const mcpDetails = mcpToolDetails(display, result, isError)
+    if (mcpDetails) {
+      this.emitReasoning(turn, mcpDetails)
+    } else if (name.startsWith("acp_") && (!message || isError)) {
       const rawInput = update.rawInput ?? (usesDiff ? input : undefined)
       const args = rawInput === undefined ? "" : `\n${JSON.stringify(rawInput, null, 2)}`
       const details = this.nativeToolDetails(update, result)
@@ -2559,7 +2563,7 @@ export class SessionBridgeManager {
   }
 
   private nativeToolDetails(update: AcpSessionUpdate, result: ReturnType<typeof nativeToolOutput>): string {
-    const output = typeof result === "string" ? result : result.value.map((item) => item.type === "text" ? item.text : `[${item.name ?? item.mime}]`).join("\n")
+    const output = nativeToolResultText(result)
     return output && output !== (update.title ?? "Completed") ? `\n${output}` : ""
   }
 
