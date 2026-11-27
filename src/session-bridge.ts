@@ -47,7 +47,7 @@ const NATIVE_TOOL_FINAL_STATUS = new Set(["completed", "failed", "error", "cance
 const STEERING_INTERACTION_ERROR = /the running prompt is waiting for a permission or question answer/i
 
 type InboxDelivery = "steer" | "queue"
-type InboxUser = { delivery: InboxDelivery; delivered: boolean; onSettled?: () => void }
+type InboxInput = { delivery?: InboxDelivery; delivered: boolean; onSettled?: () => void }
 type OpenCodeSessionID = Parameters<Plugin.Context["session"]["synthetic"]>[0]["sessionID"]
 
 export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
@@ -140,6 +140,11 @@ interface UsageRecording {
   started: boolean
 }
 
+interface SteerBoundary {
+  readonly controller: ReadableStreamDefaultController<LanguageModelV3StreamPart>
+  pending?: Promise<void>
+}
+
 interface ActiveTurn {
   controller?: ReadableStreamDefaultController<LanguageModelV3StreamPart>
   controllerCleanup?: () => void
@@ -163,7 +168,7 @@ interface ActiveTurn {
   supersededUsage?: LanguageModelV3Usage
   usageRecording?: { recording: UsageRecording; settled: Promise<void> }
   awaitingTakeover?: boolean
-  steerBoundary?: Promise<void>
+  steerBoundary?: SteerBoundary
   parkedForSteer?: boolean
   interrupted?: boolean
   readonly seenInputs?: Set<string>
@@ -480,7 +485,7 @@ export class SessionBridgeManager {
   private readonly subagents: SubagentSessions
   readonly mcpRelay: McpRelayServer
   private sessions = new Map<string, BridgeSession>()
-  private readonly inboxUsers = new Map<string, Map<string, InboxUser>>()
+  private readonly inboxInputs = new Map<string, Map<string, InboxInput>>()
   private catalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS
   private onStateChanged?: (sessionID: string) => void
   private onCatalogChanged?: () => void
@@ -870,6 +875,10 @@ export class SessionBridgeManager {
           holder.owner
             ? this.handleElicitation(holder.owner, params)
             : Promise.resolve({ action: "decline" as const }),
+        onInteractionSettled: () => {
+          const owner = holder.owner
+          if (owner?.proc === proc) this.parkForSteering(owner)
+        },
         onExit: (code, signal, tail) => {
           this.activeProcs.delete(proc)
           const owner = holder.owner
@@ -1080,7 +1089,7 @@ export class SessionBridgeManager {
 
   async deleteSession(sessionID: string): Promise<void> {
     await this.subagents.stop(sessionID, true)
-    this.inboxUsers.delete(sessionID)
+    this.inboxInputs.delete(sessionID)
     if (!this.sessions.has(sessionID)) return
     await this.resetSession(sessionID)
     const s = this.sessions.get(sessionID)
@@ -1181,47 +1190,58 @@ export class SessionBridgeManager {
     if (s) await this.interruptTurn(s, reason)
   }
 
-  trackInboxUser(sessionID: string, inboxID: string, delivery: InboxDelivery): void {
+  trackInboxInput(sessionID: string, inboxID: string, delivery: InboxDelivery): void {
     const s = this.sessions.get(sessionID)
     if (s?.activeTurn?.seenInputs?.has(inboxID)) return
-    let inbox = this.inboxUsers.get(sessionID)
-    if (!inbox) this.inboxUsers.set(sessionID, inbox = new Map())
+    const inbox = this.getOrCreateInbox(sessionID)
+    if (inbox.get(inboxID)?.delivered) return
     inbox.set(inboxID, { delivery, delivered: false })
     if (s && delivery === "steer") this.parkForSteering(s)
   }
 
+  observeDeliveredSubagentNotice(sessionID: string, inboxID: string): void {
+    // 会话上下文来自已写入的历史，可能先于订阅收到 InboxDelivered。
+    this.getOrCreateInbox(sessionID).set(inboxID, { delivered: true })
+  }
+
   changeInboxDelivery(sessionID: string, inboxID: string, delivery: InboxDelivery): void {
-    const item = this.inboxUsers.get(sessionID)?.get(inboxID)
+    const item = this.inboxInputs.get(sessionID)?.get(inboxID)
     if (!item || item.delivered) return
     item.delivery = delivery
     const s = this.sessions.get(sessionID)
     if (s && delivery === "steer") this.parkForSteering(s)
   }
 
-  settleInboxUser(sessionID: string, inboxID: string, delivered: boolean): void {
-    const inbox = this.inboxUsers.get(sessionID)
+  settleInboxInput(sessionID: string, inboxID: string, delivered: boolean): void {
+    const inbox = this.inboxInputs.get(sessionID)
     const item = inbox?.get(inboxID)
     if (item && delivered) item.delivered = true
-    else this.removeInboxUser(sessionID, inboxID)
+    else this.removeInboxInput(sessionID, inboxID)
     item?.onSettled?.()
   }
 
   async finishSteeringInbox(sessionID: string): Promise<void> {
-    for (const [id, item] of this.inboxUsers.get(sessionID) ?? []) {
-      if (item.delivered) this.removeInboxUser(sessionID, id)
+    for (const [id, item] of this.inboxInputs.get(sessionID) ?? []) {
+      if (item.delivered) this.removeInboxInput(sessionID, id)
     }
     const s = this.sessions.get(sessionID)
     if (s?.activeTurn?.parkedForSteer) await this.interruptTurn(s, "OpenCode ended the Antigravity step")
   }
 
-  private removeInboxUser(sessionID: string, inboxID: string): void {
-    const inbox = this.inboxUsers.get(sessionID)
+  private getOrCreateInbox(sessionID: string): Map<string, InboxInput> {
+    let inbox = this.inboxInputs.get(sessionID)
+    if (!inbox) this.inboxInputs.set(sessionID, inbox = new Map())
+    return inbox
+  }
+
+  private removeInboxInput(sessionID: string, inboxID: string): void {
+    const inbox = this.inboxInputs.get(sessionID)
     inbox?.delete(inboxID)
-    if (inbox?.size === 0) this.inboxUsers.delete(sessionID)
+    if (inbox?.size === 0) this.inboxInputs.delete(sessionID)
   }
 
   private async waitForInboxDeliveries(sessionID: string, users: readonly AcpUserInput[]): Promise<void> {
-    const inbox = this.inboxUsers.get(sessionID)
+    const inbox = this.inboxInputs.get(sessionID)
     if (!inbox) return
     const items = users.flatMap(({ id }) => {
       const item = inbox.get(id)
@@ -1424,7 +1444,7 @@ export class SessionBridgeManager {
     )
     this.activeProcs.clear()
     this.sessions.clear()
-    this.inboxUsers.clear()
+    this.inboxInputs.clear()
     this.warmedIdleSessions.length = 0
     try {
       await this.mcpRelay.stop()
@@ -1614,6 +1634,9 @@ export class SessionBridgeManager {
           onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
           onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
           onElicitation: (params) => this.handleElicitation(s, params),
+          onInteractionSettled: () => {
+            if (s.proc === proc) this.parkForSteering(s)
+          },
           onExit: (code, signal, tail) => {
             this.handleProcExit(s, proc, code, signal, tail, disposedByBridge)
           },
@@ -2049,6 +2072,7 @@ export class SessionBridgeManager {
             content: [{ type: "text", text: "MCP tool call aborted by ACP host." }],
             isError: true,
           })
+          this.parkForSteering(s)
         }
       }
       signal.addEventListener("abort", onAbort, { once: true })
@@ -2068,17 +2092,33 @@ export class SessionBridgeManager {
 
   private parkForSteering(s: BridgeSession): void {
     const turn = s.activeTurn
-    if (!turn?.controller || !turn.promptRequest || turn.promptSettled || turn.interrupted || turn.awaitingTakeover || turn.steerBoundary) return
+    const controller = turn?.controller
+    if (!turn || !controller || !turn.promptRequest || turn.interrupted || turn.promptError || turn.awaitingTakeover || turn.steerBoundary?.pending) return
+    // 用量补记由当前流完成，切换会让原流失去结算资格。
+    if (turn.usageRecording) return
     if (turn.pendingMcpCalls.size || s.proc?.awaitingInteraction) return
-    const pending = [...(this.inboxUsers.get(s.sessionID)?.values() ?? [])].some((item) => item.delivery === "steer" && !item.delivered)
+
+    // 交互可能在预约期间开始。回复后复用同一条流已有的预约。
+    const reserved = turn.steerBoundary
+    turn.steerBoundary = undefined
+    if (reserved?.controller === controller) {
+      this.finishSteerStep(turn)
+      return
+    }
+    if (turn.promptSettled) return
+
+    const pending = [...(this.inboxInputs.get(s.sessionID)?.values() ?? [])].some((item) => item.delivery === "steer" && !item.delivered)
     if (!pending) return
 
-    // Reserve a host step before releasing this stream. If the user withdraws
-    // the Steer, that step still reattaches to the original ACP prompt.
-    turn.steerBoundary = this.reserveSteerStep(s).then((reserved) => {
-      if (!reserved || s.activeTurn !== turn || !turn.controller || turn.interrupted || turn.promptError || turn.pendingMcpCalls.size || s.proc?.awaitingInteraction) return
-      this.finishSteerStep(turn)
-    }).finally(() => { turn.steerBoundary = undefined })
+    // 即使用户撤回 Steer，宿主也需要一步来接回原 ACP 请求。
+    const boundary: SteerBoundary = { controller }
+    turn.steerBoundary = boundary
+    boundary.pending = this.reserveSteerStep(s).then((admitted) => {
+      boundary.pending = undefined
+      // MCP 工具可以在预约完成前结束这步，下一条流需要独立判断。
+      if (!admitted || turn.controller !== controller) turn.steerBoundary = undefined
+      if (admitted && s.activeTurn === turn) this.parkForSteering(s)
+    })
   }
 
   private async reserveSteerStep(s: BridgeSession): Promise<boolean> {
@@ -2111,7 +2151,7 @@ export class SessionBridgeManager {
   private markInputsSent(s: BridgeSession, turn: ActiveTurn, inputs: readonly AcpUserInput[]): void {
     for (const { id } of inputs) {
       turn.seenInputs?.add(id)
-      this.removeInboxUser(s.sessionID, id)
+      this.removeInboxInput(s.sessionID, id)
     }
   }
 
@@ -2593,7 +2633,7 @@ export class SessionBridgeManager {
     const prompt = turn.promptRequest
     const controller = turn.controller
     const ownsStream = () => s.activeTurn === turn && turn.promptRequest === prompt && turn.controller === controller && !turn.interrupted
-    if (turn.steerBoundary) await turn.steerBoundary
+    if (turn.steerBoundary?.pending) await turn.steerBoundary.pending
     if (turn.subagentCards?.size) await Promise.all(turn.subagentCards)
     if (!controller || !ownsStream() || turn.usageRecording) return
     const usage = buildUsage(turn.promptResult?.usage, s.lastContextUsed)
@@ -2919,7 +2959,7 @@ export class SessionBridgeManager {
         s.hostModelID = modelID
         await bridge.waitForInboxDeliveries(sessionID, users)
         const existingTurn = s.activeTurn
-        const inbox = bridge.inboxUsers.get(sessionID)
+        const inbox = bridge.inboxInputs.get(sessionID)
         const steers = users.filter(({ id }) => {
           const item = inbox?.get(id)
           return item?.delivered && item.delivery === "steer" && !existingTurn?.seenInputs?.has(id)

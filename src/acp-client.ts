@@ -385,6 +385,7 @@ export interface AcpProcessOptions {
   ) => Promise<AcpPermissionOutcome>
   /** Answers form elicitations such as `ask_question`. Without it, forms are declined. */
   readonly onElicitation?: (params: AcpElicitationRequestParams) => Promise<AcpElicitationResponse>
+  readonly onInteractionSettled?: () => void
   readonly onExit?: (code: number | null, signal: NodeJS.Signals | null, stderrTail: string) => void
   readonly onLog?: (level: "warn" | "debug", message: string, meta?: Record<string, unknown>) => void
 }
@@ -707,6 +708,7 @@ export class AcpProcess {
       await this.replyToInteraction(id, method, params)
     } finally {
       this.pendingInteractions--
+      if (this.pendingInteractions === 0) this.options.onInteractionSettled?.()
     }
   }
 
