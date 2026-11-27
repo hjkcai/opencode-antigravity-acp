@@ -132,7 +132,12 @@ export default Plugin.define({
             input.options[ACP_SUBAGENT_NOTICE_OPTION] = true
           }
           input.messages = input.messages.filter((message, index) => {
-            if (isAcpSubagentNotice(message.metadata)) return false
+            if (isAcpSubagentNotice(message.metadata)) {
+              if (index > lastAssistant && message.id && input.model.providerID === ACP_PROVIDER_ID) {
+                bridge.observeDeliveredSubagentNotice(input.sessionID, message.id)
+              }
+              return false
+            }
             if (message.metadata?.source !== STEER_BOUNDARY_SOURCE) return true
             if (index > lastAssistant && input.model.providerID === ACP_PROVIDER_ID) markAcpSteerBoundary(input.options)
             return false
@@ -280,7 +285,10 @@ export default Plugin.define({
                   return
                 }
                 if (evt.type === "session.inbox.enqueued") {
-                  if (evt.data.item.type === "user") bridge.trackInboxUser(sid, evt.data.inboxID, evt.data.item.delivery)
+                  const { item, inboxID } = evt.data
+                  if (item.type === "user" || (item.type === "synthetic" && isAcpSubagentNotice(item.payload.metadata))) {
+                    bridge.trackInboxInput(sid, inboxID, item.delivery)
+                  }
                   return
                 }
                 if (evt.type === "session.inbox.delivery.changed") {
@@ -288,7 +296,7 @@ export default Plugin.define({
                   return
                 }
                 if (evt.type === "session.inbox.delivered" || evt.type === "session.inbox.cancelled") {
-                  bridge.settleInboxUser(sid, evt.data.inboxID, evt.type === "session.inbox.delivered")
+                  bridge.settleInboxInput(sid, evt.data.inboxID, evt.type === "session.inbox.delivered")
                   return
                 }
                 await bridge.finishSteeringInbox(sid)

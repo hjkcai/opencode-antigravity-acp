@@ -114,6 +114,143 @@ function captureAdditionalUsage(ctx: ReturnType<typeof makeMockCtx>, bridge: Ses
 }
 
 describe("OpenCode Steer", () => {
+  test.each(["none", "before reservation", "during reservation"])("delivers a subagent notice on the original ACP request (interaction: %s)", async (interaction) => {
+    const original = Promise.withResolvers<AcpPromptResult>()
+    const reservation = Promise.withResolvers<void>()
+    const interactionChecked = Promise.withResolvers<void>()
+    const ctx = makeMockCtx()
+    let waiting = interaction === "before reservation"
+    let settleInteraction: (() => void) | undefined
+    let emitUpdate: ((sessionID: string, update: AcpSessionUpdate) => void) | undefined
+    let boundaries = 0
+    let prompts = 0
+    ctx.session.synthetic = () => Effect.promise(() => {
+      boundaries++
+      return reservation.promise
+    })
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      createProc: ({ onUpdate, onInteractionSettled }) => {
+        settleInteraction = onInteractionSettled
+        emitUpdate = onUpdate
+        return {
+          isClosed: false,
+          get awaitingInteraction() {
+            if (waiting && boundaries > 0) interactionChecked.resolve()
+            return waiting
+          },
+          initialize: async () => ({}), authenticate: async () => ({}),
+          newSession: async () => ({ sessionId: "agy-notice" }),
+          setModel: async () => {}, setMode: async () => {}, dispose: async () => {},
+          prompt: () => { prompts++; return original.promise },
+        } as AcpProcess
+      },
+    })
+    const sid = "ses-notice"
+    const headers = { "x-opencode-session-id": sid }
+    const prompt = [{ role: "user" as const, content: [{ type: "text" as const, text: "Start" }] }]
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    try {
+      await bridge.setCodeMode(sid, false)
+      const first = await lm.doStream(withUserIds(headers, prompt, ["original"]))
+      bridge.trackInboxInput(sid, "notice-1", "steer")
+      bridge.trackInboxInput(sid, "notice-2", "steer")
+      if (interaction === "before reservation") {
+        expect(boundaries).toBe(0)
+        waiting = false
+        settleInteraction?.()
+      }
+      if (interaction === "during reservation") waiting = true
+      reservation.resolve()
+      if (interaction === "during reservation") {
+        await interactionChecked.promise
+        waiting = false
+        settleInteraction?.()
+      }
+
+      expect((await readAllParts(first.stream)).at(-1)?.finishReason.raw).toBe("steer")
+      expect(boundaries).toBe(1)
+      for (const id of ["notice-1", "notice-2", "notice-3"]) bridge.observeDeliveredSubagentNotice(sid, id)
+      bridge.trackInboxInput(sid, "notice-3", "steer")
+      const resumed = await lm.doStream({
+        prompt,
+        headers,
+        providerOptions: { [ACP_PROVIDER_ID]: { [ACP_SUBAGENT_NOTICE_OPTION]: true } },
+      })
+      emitUpdate?.("agy-notice", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Continued" } })
+      original.resolve({ stopReason: "end_turn" })
+      const parts = await readAllParts(resumed.stream)
+      expect(parts.find((part) => part.type === "text-delta")?.delta).toBe("Continued")
+      expect(parts.at(-1)?.finishReason.raw).toBe("end_turn")
+      expect(prompts).toBe(1)
+      expect(boundaries).toBe(1)
+    } finally {
+      reservation.resolve()
+      original.resolve({})
+      await bridge.disposeAll()
+    }
+  })
+
+  test("finishes the original stream when an interaction clears during final usage recording", async () => {
+    const original = Promise.withResolvers<AcpPromptResult>()
+    const reservation = Promise.withResolvers<void>()
+    const interactionChecked = Promise.withResolvers<void>()
+    const recordingStarted = Promise.withResolvers<void>()
+    const recordingRelease = Promise.withResolvers<void>()
+    const ctx = makeMockCtx()
+    const acpID = "agy-notice-usage"
+    let waiting = false
+    let settleInteraction: (() => void) | undefined
+    let emitUpdate: ((sessionID: string, update: AcpSessionUpdate) => void) | undefined
+    ctx.session.synthetic = () => Effect.promise(() => reservation.promise)
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      createProc: ({ onUpdate, onInteractionSettled }) => {
+        settleInteraction = onInteractionSettled
+        emitUpdate = onUpdate
+        return {
+          isClosed: false,
+          get awaitingInteraction() {
+            if (waiting) interactionChecked.resolve()
+            return waiting
+          },
+          initialize: async () => ({}), authenticate: async () => ({}),
+          newSession: async () => ({ sessionId: acpID }),
+          setModel: async () => {}, setMode: async () => {}, dispose: async () => {},
+          prompt: () => original.promise,
+        } as AcpProcess
+      },
+    })
+    const sid = "ses-notice-usage"
+    const recordings = captureAdditionalUsage(ctx, bridge, () => {
+      recordingStarted.resolve()
+      return recordingRelease.promise
+    })
+    try {
+      await bridge.setCodeMode(sid, false)
+      const first = await bridge.createLanguageModel("gemini-4-neon").doStream({
+        headers: { "x-opencode-session-id": sid },
+        prompt: [{ role: "user", content: [{ type: "text", text: "Start" }] }],
+      })
+      bridge.trackInboxInput(sid, "notice", "steer")
+      waiting = true
+      reservation.resolve()
+      await interactionChecked.promise
+      emitUpdate?.(acpID, { sessionUpdate: "usage_update", used: 20 })
+      original.resolve({ stopReason: "end_turn", usage: { inputTokens: 25, outputTokens: 5, cachedReadTokens: 50, totalTokens: 80 } })
+      await recordingStarted.promise
+      waiting = false
+      settleInteraction?.()
+      recordingRelease.resolve()
+      expect((await readAllParts(first.stream)).at(-1)?.finishReason.raw).toBe("end_turn")
+      expect(recordings).toHaveLength(1)
+      expect(bridge.getState(sid).busy).toBe(false)
+    } finally {
+      reservation.resolve()
+      original.resolve({})
+      recordingRelease.resolve()
+      await bridge.disposeAll()
+    }
+  })
+
   test.skipIf(process.platform !== "linux")("does not let a delayed child card close the stream after Steer takes over", async () => {
     const original = Promise.withResolvers<AcpPromptResult>()
     const steered = Promise.withResolvers<AcpPromptResult>()
@@ -147,12 +284,12 @@ describe("OpenCode Steer", () => {
     try {
       const first = await lm.doStream(withUserIds(headers, [user("start")], ["original"]))
       update(acpID, { sessionUpdate: "tool_call", toolCallId: "call_child", name: "invoke_subagent", status: "completed", rawInput: { Role: "Check", Prompt: "Read the fixture", TypeName: "research" } })
-      bridge.trackInboxUser(sid, "steer", "steer")
+      bridge.trackInboxInput(sid, "steer", "steer")
       original.resolve({ stopReason: "end_turn" })
       await Promise.resolve()
       boundary.resolve()
       expect((await readAllParts(first.stream)).at(-1)?.finishReason.raw).toBe("steer")
-      bridge.settleInboxUser(sid, "steer", true)
+      bridge.settleInboxInput(sid, "steer", true)
       const next = await lm.doStream(withUserIds(headers, [user("start"), user("keep going")], ["original", "steer"]))
       const result = readAllParts(next.stream)
       childCreation.resolve()
@@ -209,25 +346,27 @@ describe("OpenCode Steer", () => {
       await bridge.setCodeMode(sid, false)
       const first = await lm.doStream(withUserIds(headers, [user("start")], ["original"]))
       update("agy-steer", { sessionUpdate: "tool_call", toolCallId: "shell", name: "run_command", kind: "execute", status: "in_progress", rawInput: { CommandLine: "sleep 1" } })
-      bridge.trackInboxUser(sid, "withdrawn", "steer")
+      bridge.trackInboxInput(sid, "withdrawn", "steer")
       expect((await readAllParts(first.stream)).at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "steer" } })
-      bridge.settleInboxUser(sid, "withdrawn", false)
+      bridge.settleInboxInput(sid, "withdrawn", false)
       const resumed = await lm.doStream(withUserIds(headers, [user("start")], ["original"], true))
       expect(requests).toHaveLength(1)
-      bridge.trackInboxUser(sid, "queued", "steer")
+      bridge.trackInboxInput(sid, "queued", "steer")
       expect((await readAllParts(resumed.stream)).at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "steer" } })
       bridge.changeInboxDelivery(sid, "queued", "queue")
       const afterQueue = await lm.doStream(withUserIds(headers, [user("start")], ["original"], true))
       expect(requests).toHaveLength(1)
-      bridge.trackInboxUser(sid, "original", "steer")
+      bridge.trackInboxInput(sid, "original", "steer")
       expect(bridge.getState(sid).busy).toBe(true)
       bridge.changeInboxDelivery(sid, "queued", "steer")
-      bridge.trackInboxUser(sid, "no-longer-pending", "steer")
-      bridge.settleInboxUser(sid, "no-longer-pending", false)
-      bridge.trackInboxUser(sid, "second", "steer")
+      bridge.trackInboxInput(sid, "no-longer-pending", "steer")
+      bridge.settleInboxInput(sid, "no-longer-pending", false)
+      bridge.trackInboxInput(sid, "subagent-notice", "steer")
+      bridge.trackInboxInput(sid, "second", "steer")
       expect((await readAllParts(afterQueue.stream)).at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "steer" } })
-      bridge.settleInboxUser(sid, "queued", true)
-      bridge.settleInboxUser(sid, "second", true)
+      bridge.observeDeliveredSubagentNotice(sid, "subagent-notice")
+      bridge.settleInboxInput(sid, "queued", true)
+      bridge.settleInboxInput(sid, "second", true)
       const next = await lm.doStream(withUserIds(headers, [user("start"), user("same text"), user("same text")], ["original", "queued", "second"]))
       expect(requests).toEqual([
         { id: "agy-steer", blocks: [{ type: "text", text: "start" }] },
@@ -281,8 +420,8 @@ describe("OpenCode Steer", () => {
     try {
       expect(bridge.hasSession(sid)).toBe(false)
       for (const id of ["first", "second"]) {
-        bridge.trackInboxUser(sid, id, "steer")
-        bridge.settleInboxUser(sid, id, true)
+        bridge.trackInboxInput(sid, id, "steer")
+        bridge.settleInboxInput(sid, id, true)
       }
       await bridge.setCodeMode(sid, false)
       const options = withUserIds({ "x-opencode-session-id": sid }, [
@@ -3720,11 +3859,12 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     withQuestionTool = true,
     beforeAsk?: (onUpdate: (sid: string, update: AcpSessionUpdate) => void, sid: string) => void,
     afterAsk?: (onUpdate: (sid: string, update: AcpSessionUpdate) => void, sid: string) => void,
+    ctx = makeMockCtx(),
   ) {
     const responses: any[] = []
     let releasePrompt!: () => void
     const promptDone = new Promise<void>((r) => (releasePrompt = r))
-    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
       createProc: ({ onUpdate, onElicitation }) =>
         ({
           isClosed: false,
@@ -3768,8 +3908,15 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     return { bridge, lm, headers, user, responses, promptDone }
   }
 
-  test("asks through OpenCode's question tool and answers the elicitation", async () => {
-    const { bridge, lm, headers, user, responses } = makeQuestionBridge()
+  test.each([false, true])("answers an elicitation through OpenCode (notice reservation pending: %s)", async (withNotice) => {
+    const boundary = Promise.withResolvers<void>()
+    const ctx = makeMockCtx()
+    const question = makeQuestionBridge(true, withNotice ? (onUpdate, sid) => {
+      question.bridge.trackInboxInput(question.headers["x-opencode-session-id"], "notice", "steer")
+      onUpdate(sid, { sessionUpdate: "tool_call", toolCallId: "ask", name: "ask_question", status: "in_progress" })
+    } : undefined, withNotice ? () => boundary.resolve() : undefined, ctx)
+    const { bridge, lm, headers, user, responses } = question
+    if (withNotice) ctx.session.synthetic = () => Effect.promise(() => boundary.promise)
     const first = await readAllParts((await lm.doStream({ prompt: [user], headers } as any)).stream)
 
     // agy's own open ask_question call is closed so the question can be dispatched.
@@ -3781,6 +3928,7 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     const output =
       'User has answered your questions: "What is your favorite color?"="(Recommended) Blue", ' +
       '"Which pets?"="Cat", "Anything else?"="Unanswered". You can now continue with the user\'s answers in mind.'
+    if (withNotice) bridge.observeDeliveredSubagentNotice(headers["x-opencode-session-id"], "notice")
     const second = await readAllParts(
       (
         await lm.doStream({
@@ -3801,6 +3949,7 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     // Updates for agy's settled ask_question call are ignored.
     expect(second.filter((p) => p.type === "tool-result")).toHaveLength(0)
     expect(second.find((p) => p.type === "text-delta")?.delta).toBe("Thanks")
+    expect(second.at(-1)?.finishReason.raw).toBe("end_turn")
     await bridge.disposeAll()
   })
 
