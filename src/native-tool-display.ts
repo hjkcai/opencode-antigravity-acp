@@ -181,7 +181,8 @@ export function nativeToolDetails(update: AcpSessionUpdate, display: ToolDisplay
       ? update.rawInput ?? update.args ?? (display.usesDiff ? display.input : undefined)
       : display.input
   const rawOutput = nativeToolResultText(result)
-  const output = isError || rawOutput !== (update.title ?? "Completed") ? rawOutput : ""
+  // 非 MCP 工具沿用旧行为，过滤 nativeToolOutput 填入的 "Completed" 占位；MCP 详情保持与旧版逐字节一致。
+  const output = display.mcp ? rawOutput : (isError || rawOutput !== (update.title ?? "Completed") ? rawOutput : "")
   const sections = [`<details>\n<summary>${title} (${isError ? "failed" : "completed"})</summary>`]
   if (args !== undefined) sections.push(`**Arguments**\n\n${fencedCode(JSON.stringify(args, null, 2), "json")}`)
   if (output) sections.push(`**${isError ? "Error" : "Result"}**\n\n${fencedCode(output, "text")}`)
