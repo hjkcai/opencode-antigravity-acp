@@ -1096,7 +1096,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
     expect(parts.find((p) => p.type === "reasoning-delta").delta).toContain(`"screen"\n]\n${JSON.stringify(rawOutput, null, 2)}\n[image/png]\nACP session: child_1`)
   })
 
-  test("shows the actual MCP tool name and keeps arguments and results in foldable details", async () => {
+  test("shows MCP with a single Name field and keeps arguments and results in foldable details", async () => {
     const rawInput = { ServerName: "gongfeng", ToolName: "create_merge_request", Arguments: { target_branch: "main" } }
     const rawOutput = { message: "Created", metadata: { number: 7 } }
     const error = "Denied\n```\n</details>\nA literal closing tag"
@@ -1109,8 +1109,10 @@ describe("SessionBridgeManager native ACP tool results", () => {
     ])
 
     const calls = parts.filter((part) => part.type === "tool-call")
-    expect(calls.map((part) => part.toolName)).toEqual(["gongfeng.create_merge_request", "gongfeng.update_merge_request", "acp_call_mcp_tool"])
-    expect(calls[0]).toMatchObject({ providerExecuted: true, dynamic: true, input: JSON.stringify(rawInput) })
+    expect(calls.map((part) => part.toolName)).toEqual(["MCP", "MCP", "acp_call_mcp_tool"])
+    expect(calls[0]).toMatchObject({ providerExecuted: true, dynamic: true })
+    expect(JSON.parse(calls[0].input)).toEqual({ Name: "gongfeng.create_merge_request" })
+    expect(JSON.parse(calls[1].input)).toEqual({ Name: "gongfeng.update_merge_request" })
     const results = parts.filter((part) => part.type === "tool-result")
     expect(results.map((part) => [part.toolCallId, part.toolName])).toEqual(calls.map((part) => [part.toolCallId, part.toolName]))
     expect(results[0].result).toEqual({ type: "content", value: [{ type: "text", text: JSON.stringify(rawOutput, null, 2) }] })

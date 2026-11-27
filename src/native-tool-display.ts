@@ -44,7 +44,7 @@ interface AcpDiff {
 
 type DisplayContent = { type: "text"; text: string } | { type: "file"; uri: string; mime: string; name?: string }
 type DisplayResult = string | { type: "content"; value: DisplayContent[] }
-type ToolDisplay = { name: string; input: Record<string, unknown>; usesDiff?: boolean; mcp?: true }
+type ToolDisplay = { name: string; input: Record<string, unknown>; usesDiff?: boolean; mcp?: { name: string; args: unknown } }
 
 export function mergeToolUpdate(previous: AcpSessionUpdate | undefined, update: AcpSessionUpdate): AcpSessionUpdate {
   const rawInput = update.rawInput === undefined ? update.args : update.rawInput
@@ -72,7 +72,8 @@ export function nativeToolDisplay(update: AcpSessionUpdate, diff?: AcpDiff): Too
     const tool = text(input, "ToolName")?.trim()
     if (server && tool && MCP_NAME.test(server) && MCP_NAME.test(tool)) {
       const qualifiedName = `${server}.${tool}`
-      return { name: qualifiedName, input, mcp: true }
+      const args = Object.entries(input).find(([key]) => normalizeField(key) === "arguments")?.[1]
+      return { name: "MCP", input: { Name: qualifiedName }, mcp: { name: qualifiedName, args } }
     }
   }
 
@@ -175,9 +176,9 @@ export function nativeToolResultText(result: DisplayResult): string {
 export function mcpToolDetails(display: ToolDisplay, result: DisplayResult, isError: boolean): string | undefined {
   if (!display.mcp) return
 
-  const args = Object.entries(display.input).find(([key]) => normalizeField(key) === "arguments")?.[1]
+  const { name, args } = display.mcp
   const output = nativeToolResultText(result)
-  const sections = [`<details>\n<summary>${display.name} (${isError ? "failed" : "completed"})</summary>`]
+  const sections = [`<details>\n<summary>${name} (${isError ? "failed" : "completed"})</summary>`]
   if (args !== undefined) sections.push(`**Arguments**\n\n${fencedCode(JSON.stringify(args, null, 2), "json")}`)
   if (output) sections.push(`**${isError ? "Error" : "Result"}**\n\n${fencedCode(output, "text")}`)
   sections.push("</details>")
