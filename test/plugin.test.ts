@@ -1132,6 +1132,18 @@ describe("SessionBridgeManager native ACP tool results", () => {
     expect(details[1]).toContain(`\`\`\`\`text\n${error}\n\`\`\`\``)
   })
 
+  test("keeps the MCP thinking details unchanged when agy returns no output", async () => {
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", toolCallId: "noop", name: "call_mcp_tool", status: "completed", rawInput: { ServerName: "gongfeng", ToolName: "noop", Arguments: { x: 1 } } },
+    ])
+
+    const details = parts.find((part) => part.type === "reasoning-delta")?.delta
+    expect(details).toContain("<summary>gongfeng.noop (completed)</summary>")
+    expect(details).toContain("**Arguments**\n\n```json\n{\n  \"x\": 1\n}\n```")
+    // MCP 详情沿用旧格式，即便结果是 nativeToolOutput 填入的占位文本也照常展示。
+    expect(details).toContain("**Result**\n\n```text\nCompleted\n```")
+  })
+
   test("keeps details for empty writes and ACP child session references", async () => {
     const parts = await streamToolUpdates([
       { sessionUpdate: "tool_call", toolCallId: "empty", name: "write_to_file", status: "completed", content: [
