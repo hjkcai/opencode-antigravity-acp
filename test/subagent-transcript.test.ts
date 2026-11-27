@@ -150,7 +150,7 @@ test.skipIf(process.platform !== "linux")("closes pending tools and retains an A
   }
 })
 
-test.skipIf(process.platform !== "linux")("replays MCP arguments and output in the subagent's reasoning", async () => {
+test.skipIf(process.platform !== "linux")("replays MCP and generic ACP tool details in the subagent's reasoning", async () => {
   const brain = await mkdtemp(join(tmpdir(), "agy-subagent-mcp-"))
   const callID = "call_mcp"
   const args = { ServerName: "gongfeng", ToolName: "get_commit_combined_status", Arguments: { ref: "main" } }
@@ -165,18 +165,33 @@ test.skipIf(process.platform !== "linux")("replays MCP arguments and output in t
       sourceMetadata: { tool: { conversationId: PARENT, toolCall: { name: "invoke_subagent", id: callID } } },
     })
     await writeSteps(join(childData, "logs", "transcript.jsonl"), [
-      { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "call_mcp_tool", args }] },
+      { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [
+        { name: "call_mcp_tool", args },
+        { name: "manage_task", args: { Action: "list" } },
+      ] },
       { step_index: 2, type: "GENERIC", status: "DONE", content: "Status is green" },
-      { step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", content: "Checked" },
+      { step_index: 3, type: "GENERIC", status: "DONE", content: "No active tasks" },
+      { step_index: 4, type: "PLANNER_RESPONSE", status: "DONE", content: "Checked" },
     ])
     const parts = await Array.fromAsync(subagentTranscriptStream(brain, { parentID: PARENT, callID, launches: subagentLaunches(LAUNCH), index: 0 }, new AbortController().signal))
     const qualifiedName = "gongfeng.get_commit_combined_status"
-    expect(parts.find((part) => part.type === "tool-call")).toMatchObject({ toolName: "MCP", input: JSON.stringify({ Name: qualifiedName }), providerExecuted: true })
-    expect(parts.find((part) => part.type === "tool-result")).toMatchObject({ toolName: "MCP", isError: false })
-    const details = parts.find((part) => part.type === "reasoning-delta")?.delta
-    expect(details).toContain(`<summary>${qualifiedName} (completed)</summary>`)
-    expect(details).toContain('"ref": "main"')
-    expect(details).toContain("Status is green")
+    const calls = parts.filter((part) => part.type === "tool-call")
+    expect(calls).toMatchObject([
+      { toolName: "MCP", input: JSON.stringify({ Name: qualifiedName }), providerExecuted: true },
+      { toolName: "acp_manage_task", providerExecuted: true },
+    ])
+    expect(parts.filter((part) => part.type === "tool-result")).toMatchObject([
+      { toolName: "MCP", isError: false },
+      { toolName: "acp_manage_task", isError: false },
+    ])
+    const details = parts.filter((part) => part.type === "reasoning-delta").map((part) => part.delta)
+    expect(details).toHaveLength(2)
+    expect(details[0]).toContain(`<summary>${qualifiedName} (completed)</summary>`)
+    expect(details[0]).toContain('"ref": "main"')
+    expect(details[0]).toContain("Status is green")
+    expect(details[1]).toContain("<summary>manage_task (completed)</summary>")
+    expect(details[1]).toContain('"Action": "list"')
+    expect(details[1]).toContain("No active tasks")
   } finally {
     await rm(brain, { recursive: true })
   }

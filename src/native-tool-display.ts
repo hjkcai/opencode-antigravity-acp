@@ -173,12 +173,16 @@ export function nativeToolResultText(result: DisplayResult): string {
   return typeof result === "string" ? result : result.value.map((item) => item.type === "text" ? item.text : `[${item.name ?? item.mime}]`).join("\n")
 }
 
-export function mcpToolDetails(display: ToolDisplay, result: DisplayResult, isError: boolean): string | undefined {
-  if (!display.mcp) return
-
-  const { name, args } = display.mcp
-  const output = nativeToolResultText(result)
-  const sections = [`<details>\n<summary>${name} (${isError ? "failed" : "completed"})</summary>`]
+export function nativeToolDetails(update: AcpSessionUpdate, display: ToolDisplay, result: DisplayResult, isError: boolean): string {
+  const title = escapeSummary(display.mcp?.name ?? update.title ?? update.name ?? display.name)
+  const args = display.mcp
+    ? display.mcp.args
+    : display.name.startsWith("acp_")
+      ? update.rawInput ?? update.args ?? (display.usesDiff ? display.input : undefined)
+      : display.input
+  const rawOutput = nativeToolResultText(result)
+  const output = isError || rawOutput !== (update.title ?? "Completed") ? rawOutput : ""
+  const sections = [`<details>\n<summary>${title} (${isError ? "failed" : "completed"})</summary>`]
   if (args !== undefined) sections.push(`**Arguments**\n\n${fencedCode(JSON.stringify(args, null, 2), "json")}`)
   if (output) sections.push(`**${isError ? "Error" : "Result"}**\n\n${fencedCode(output, "text")}`)
   sections.push("</details>")
@@ -191,6 +195,10 @@ export function nativeEditInput(diff: AcpDiff): Record<string, unknown> {
 
 function normalizedToolName(name: string | undefined): string | undefined {
   return name?.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().replace(/[^a-z0-9_]+/g, "_")
+}
+
+function escapeSummary(value: string): string {
+  return value.replace(/\s+/g, " ").trim().replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
 }
 
 function fencedCode(value: string, language: string): string {
