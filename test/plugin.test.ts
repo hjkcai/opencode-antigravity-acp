@@ -2757,6 +2757,37 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     await bridge.disposeAll()
   })
 
+  test("a title notification on ACP resume preserves the OpenCode session title", async () => {
+    const sessionID = "ses-renamed-in-opencode"
+    const acpSessionID = "acp-saved-title"
+    const ctx = makeMockCtx({ [`${SESSION_KEY_PREFIX}${sessionID}`]: acpSessionID })
+    const titleUpdates: string[] = []
+    ctx.session.update = (update: { title?: string }) => {
+      if (update.title !== undefined) titleUpdates.push(update.title)
+      return Effect.void
+    }
+    let resumedID: string | undefined
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      createProc: ({ onUpdate }) => {
+        const proc = makeIdleFakeProc()
+        proc.resumeSession = async ({ sessionId }: { sessionId: string }) => {
+          resumedID = sessionId
+          onUpdate?.(sessionId, { sessionUpdate: "session_info_update", title: "Old AGY title" })
+          return { sessionId }
+        }
+        return proc
+      },
+    })
+    try {
+      await bridge.warmSession(sessionID)
+      await waitFor(() => bridge.getState(sessionID).connected)
+      expect(resumedID).toBe(acpSessionID)
+      expect(titleUpdates).toEqual([])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test("closing the last tab reclaims the process and reopening resumes its AGY session", async () => {
     const processes: ReturnType<typeof makeIdleFakeProc>[] = []
     const resumed: string[] = []

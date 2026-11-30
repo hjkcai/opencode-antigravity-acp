@@ -187,7 +187,6 @@ interface BridgeSession {
   hostModelID?: string
   lastModeApplied?: AcpMode
   lastError: string | null
-  lastTitleSent?: string
   contextSnapshot?: SessionContextSnapshot
   activeTurn?: ActiveTurn
   startLock?: Promise<void>
@@ -2394,19 +2393,8 @@ export class SessionBridgeManager {
 
   private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
     const kind = update.sessionUpdate
-    if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
-      if (s.auxiliary) return
-      const title = update.title.trim()
-      if (s.lastTitleSent !== title) {
-        s.lastTitleSent = title
-        Effect.runFork(
-          this.ctx.session.update({ sessionID: s.sessionID as any, title }).pipe(
-            Effect.catch(() => Effect.void),
-          ),
-        )
-      }
-      return
-    }
+    // 恢复 ACP 会话时，AGY 会重发原有标题。OpenCode 自行管理标题和手动改名。
+    if (kind === "session_info_update") return
 
     if (kind === "usage_update") {
       if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
