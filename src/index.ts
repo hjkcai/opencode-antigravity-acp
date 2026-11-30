@@ -244,6 +244,13 @@ export default Plugin.define({
           const { sessionID } = input as { sessionID: string }
           return Effect.promise(() => bridge.resetSession(sessionID))
         },
+        setTabOpen: (input) => {
+          const { sessionID, windowID, open } = input as { sessionID: string; windowID: string; open: boolean }
+          return Effect.sync(() => {
+            bridge.setTabOpen(sessionID, windowID, open)
+            return {}
+          })
+        },
         warmSession: (input) => {
           const { sessionID } = input as { sessionID?: string }
           return Effect.promise(() => bridge.warmSession(sessionID))

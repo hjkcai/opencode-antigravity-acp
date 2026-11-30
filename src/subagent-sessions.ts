@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { ACP_NATIVE_TOOL_ID_PREFIX, ACP_PROVIDER_ID } from "./history-sanitizer.js"
-import { isNativeSubagentParent, readSubagentDelivery, subagentLaunches, subagentMessage, subagentTranscriptStream, type SubagentReplay, type SubagentSource } from "./subagent-transcript.js"
+import { isNativeSubagentParent, readBackgroundTaskUpdates, readSubagentDelivery, subagentLaunches, subagentMessage, subagentTranscriptStream, type SubagentReplay, type SubagentSource } from "./subagent-transcript.js"
 
 const MIRROR_ID_PREFIX = "ses_acp_child_"
 const MAX_ROLE_CHARACTERS = 40
@@ -170,6 +170,17 @@ export class SubagentSessions {
   async discard(sessionID: string): Promise<void> {
     await this.stop(sessionID)
     await Effect.runPromise(this.ctx.session.remove({ sessionID: sessionID as SessionID })).catch(() => {})
+  }
+
+  hasActiveChildren(parentID: string): boolean {
+    for (const mirror of this.mirrors.values()) {
+      if (mirror.parentID === parentID && mirror.runs.size > 0) return true
+    }
+    return false
+  }
+
+  backgroundTaskUpdates(acpSessionID: string, startedAt: number): Promise<ReadonlyMap<string, boolean>> {
+    return readBackgroundTaskUpdates(this.brain, acpSessionID, startedAt)
   }
 
   async stop(sessionID: string, descendants = false): Promise<void> {

@@ -30,7 +30,7 @@ import {
   isSyntheticRestartAfterError,
 } from "./history-sanitizer.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
-import { ACP_MCP_CALL, mergeToolUpdate, nativeEditInput, nativeToolDetails, nativeToolDiffs, nativeToolDisplay, nativeToolOutput } from "./native-tool-display.js"
+import { ACP_MCP_CALL, mergeToolUpdate, nativeEditInput, nativeToolDetails, nativeToolDiffs, nativeToolDisplay, nativeToolOutput, nativeToolResultText } from "./native-tool-display.js"
 import { readAcpUserInputs, STEER_BOUNDARY_SOURCE, type AcpUserInput } from "./steering.js"
 import { ACP_SUBAGENT_NOTICE_OPTION, ACP_SUBAGENT_RUN_OPTION, isAcpSubagentSession, SubagentSessions } from "./subagent-sessions.js"
 import { isNativeSubagentParent, subagentLaunches, subagentMessage } from "./subagent-transcript.js"
@@ -182,6 +182,7 @@ interface BridgeSession {
   codeModeEnabled: boolean
   acpSessionId?: string
   proc?: AcpProcess
+  procStartedAt?: number
   lastModelId?: string
   hostModelID?: string
   lastModeApplied?: AcpMode
@@ -212,6 +213,7 @@ interface BridgeSession {
   settlingPrompt?: Promise<void>
   /** Foreground reservations held by live doStream turns (excluded from idle LRU). */
   foregroundCount?: number
+  backgroundTasks?: Map<string, boolean>
   lastContextUsed?: number
   /**
    * Signature of the MCP tool set actually served to `acpSessionId` at
@@ -240,6 +242,7 @@ const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000
  * resetSession (never a session with an active turn or an in-flight start).
  */
 const MAX_IDLE_WARMED_SESSIONS = 2
+const CLOSED_TAB_RECHECK_MS = 1000
 
 export type QuotaBucket = "claude-gpt" | "gemini" | "other"
 
@@ -486,6 +489,8 @@ export class SessionBridgeManager {
   readonly mcpRelay: McpRelayServer
   private sessions = new Map<string, BridgeSession>()
   private readonly inboxInputs = new Map<string, Map<string, InboxInput>>()
+  private readonly tabWindows = new Map<string, Set<string>>()
+  private readonly closedTabTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private catalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS
   private onStateChanged?: (sessionID: string) => void
   private onCatalogChanged?: () => void
@@ -934,6 +939,7 @@ export class SessionBridgeManager {
           !!v &&
           !v.activeTurn &&
           !v.startLock &&
+          !v.resetLock &&
           !(v.foregroundCount && v.foregroundCount > 0) &&
           v.proc &&
           !v.proc.isClosed
@@ -943,30 +949,93 @@ export class SessionBridgeManager {
       // Re-verify immediately before teardown so a turn that just started is
       // never interrupted by eviction.
       const victim = this.sessions.get(victimID)
-      if (!victim || victim.activeTurn || victim.startLock || (victim.foregroundCount && victim.foregroundCount > 0)) break
-      this.untrackWarmedIdle(victimID)
-      try {
-        // LRU eviction disposes ONLY the in-memory proc and clears s.proc —
-        // it must NOT call resetSession / runStorageRemove, which would erase
-        // the persisted acpSessionId needed for a later resume.
-        const proc = victim.proc
-        if (proc) {
-          this.intentionallyDisposed.add(proc)
-          this.activeProcs.delete(proc)
-          if (victim.proc === proc) victim.proc = undefined
-          if (!proc.isClosed) {
-            try {
-              await proc.dispose()
-            } catch {}
-          }
-        }
-      } catch {}
+      if (!victim || victim.activeTurn || victim.startLock || victim.resetLock || (victim.foregroundCount && victim.foregroundCount > 0)) break
+      await this.disposeSessionProcess(victim)
     }
   }
 
   private untrackWarmedIdle(sessionID: string): void {
     const idx = this.warmedIdleSessions.indexOf(sessionID)
     if (idx !== -1) this.warmedIdleSessions.splice(idx, 1)
+  }
+
+  setTabOpen(sessionID: string, windowID: string, open: boolean): void {
+    if (this.disposed || isAcpSubagentSession(sessionID)) return
+    const windows = this.tabWindows.get(sessionID) ?? new Set<string>()
+    if (open) {
+      windows.add(windowID)
+      this.tabWindows.set(sessionID, windows)
+      this.cancelClosedTabReclaim(sessionID)
+      return
+    }
+    if (!windows.delete(windowID) || windows.size > 0) return
+    this.tabWindows.delete(sessionID)
+    this.scheduleClosedTabReclaim(sessionID)
+  }
+
+  private cancelClosedTabReclaim(sessionID: string): void {
+    clearTimeout(this.closedTabTimers.get(sessionID))
+    this.closedTabTimers.delete(sessionID)
+  }
+
+  private scheduleClosedTabReclaim(sessionID: string): void {
+    const timer = setTimeout(() => void this.reclaimClosedTab(sessionID, timer), CLOSED_TAB_RECHECK_MS)
+    timer.unref?.()
+    this.closedTabTimers.set(sessionID, timer)
+  }
+
+  private async reclaimClosedTab(sessionID: string, timer: ReturnType<typeof setTimeout>): Promise<void> {
+    const session = this.sessions.get(sessionID)
+    const stillClosed = () => !this.disposed && !this.tabWindows.has(sessionID) && this.closedTabTimers.get(sessionID) === timer
+    if (!stillClosed()) return
+    const busy = () => session && (
+      session.activeTurn || session.startLock || session.resetLock || session.settlingPrompt ||
+      session.foregroundCount || session.proc?.awaitingInteraction || this.subagents.hasActiveChildren(sessionID)
+    )
+    const proc = session?.proc
+    const acpSessionID = session?.acpSessionId
+    if (session && proc && acpSessionID && !busy()) {
+      const updates = await this.subagents.backgroundTaskUpdates(acpSessionID, session.procStartedAt ?? 0).catch(() => undefined)
+      if (!stillClosed()) return
+      if (session.proc === proc && session.acpSessionId === acpSessionID) {
+        for (const [taskID, running] of updates ?? []) {
+          const tasks = session.backgroundTasks ??= new Map()
+          if (!running || !tasks.has(taskID)) tasks.set(taskID, running)
+        }
+      }
+    }
+    this.closedTabTimers.delete(sessionID)
+    if (!session) return
+    const hasBackgroundTasks = session.backgroundTasks && Array.from(session.backgroundTasks.values()).includes(true)
+    if (busy() || (session.proc && (session.proc !== proc || session.acpSessionId !== acpSessionID || hasBackgroundTasks))) {
+      this.scheduleClosedTabReclaim(sessionID)
+      return
+    }
+    await this.disposeSessionProcess(session)
+  }
+
+  private async disposeSessionProcess(session: BridgeSession): Promise<void> {
+    this.untrackWarmedIdle(session.sessionID)
+    const proc = session.proc
+    if (!proc) return
+    // Keep the conversation ID and serialize a later resume behind process exit.
+    this.intentionallyDisposed.add(proc)
+    session.proc = undefined
+    session.procStartedAt = undefined
+    session.lastModeApplied = undefined
+    session.lastModelId = undefined
+    session.backgroundTasks = undefined
+    if (session.pendingFreshHandoff) {
+      // The replacement has no history yet. Let the next start retry the persisted ID.
+      session.acpSessionId = undefined
+      session.pendingFreshHandoff = undefined
+    }
+    const disposed = proc.dispose().catch(() => {})
+    session.resetLock = disposed
+    await disposed
+    this.activeProcs.delete(proc)
+    if (session.resetLock === disposed) session.resetLock = undefined
+    this.notifyChanged(session.sessionID)
   }
 
   getState(sessionID: string): SessionPublicState {
@@ -1020,6 +1089,7 @@ export class SessionBridgeManager {
   }
 
   async resetSession(sessionID: string): Promise<SessionPublicState> {
+    this.cancelClosedTabReclaim(sessionID)
     const stoppingSubagents = this.subagents.stop(sessionID, true)
     const s = this.sessions.get(sessionID)
     if (s) {
@@ -1074,6 +1144,7 @@ export class SessionBridgeManager {
         s.pendingFreshHandoff = undefined
         s.settlingPrompt = undefined
         s.lastContextUsed = undefined
+        s.backgroundTasks = undefined
         this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
         await stoppingSubagents
@@ -1088,6 +1159,8 @@ export class SessionBridgeManager {
   }
 
   async deleteSession(sessionID: string): Promise<void> {
+    this.tabWindows.delete(sessionID)
+    this.cancelClosedTabReclaim(sessionID)
     await this.subagents.stop(sessionID, true)
     this.inboxInputs.delete(sessionID)
     if (!this.sessions.has(sessionID)) return
@@ -1376,6 +1449,9 @@ export class SessionBridgeManager {
 
   async disposeAll(): Promise<void> {
     this.disposed = true
+    for (const timer of this.closedTabTimers.values()) clearTimeout(timer)
+    this.closedTabTimers.clear()
+    this.tabWindows.clear()
     await this.subagents.dispose()
     // Let an in-flight spare warm settle, then dispose it so zero orphan procs leak.
     const warmLock = this.warmSpareLock
@@ -1544,6 +1620,7 @@ export class SessionBridgeManager {
             const res = await proc.newSession({ cwd: s.cwd, mcpServers })
             if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
             s.acpSessionId = String(res.sessionId)
+            s.backgroundTasks = undefined
             s.acpToolsSignature = acpToolsSignatureFor(s)
             s.lastModelId = undefined
             s.lastModeApplied = undefined
@@ -1575,6 +1652,7 @@ export class SessionBridgeManager {
     // resetSession() invalidates this start before it installs s.proc.
     const startCodeMode = s.codeModeEnabled
     const startGeneration = s.startGeneration
+    const startedAt = Date.now()
     // Re-checked after every await below: an invalidation landing mid-start
     // must abort before any further side effects (spawn, storage read, resume,
     // session/new), not just before install.
@@ -1716,7 +1794,9 @@ export class SessionBridgeManager {
           return
         }
         s.proc = proc
+        s.procStartedAt = startedAt
         s.acpSessionId = String(res.sessionId)
+        s.backgroundTasks = undefined
         s.acpToolsSignature = acpToolsSignatureFor(s)
         s.lastError = null
         // A warm-driven fresh *replacement* (a stored id existed but resume
@@ -1817,6 +1897,8 @@ export class SessionBridgeManager {
       return
     }
     s.lastError = `agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`
+    s.procStartedAt = undefined
+    s.backgroundTasks = undefined
     s.acpSessionId = undefined
     s.acpToolsSignature = undefined
     s.lastModelId = undefined
@@ -2452,6 +2534,14 @@ export class SessionBridgeManager {
     const snapshot = mergeToolUpdate(previous, update)
     turn.activeNativeTools.set(id, snapshot)
     if (!NATIVE_TOOL_FINAL_STATUS.has(snapshot.status ?? "")) return
+    if (s.acpSessionId && snapshot.status === "completed" && (snapshot.name === "run_command" || snapshot.name === "manage_task")) {
+      const output = nativeToolResultText(nativeToolOutput(snapshot, "shell", false))
+      for (const match of output.matchAll(/(?:^|\n)Task:\s*(\S+\/task-\d+)\s+Status:\s*(RUNNING|DONE|COMPLETED|FAILED|CANCELLED|KILLED|EXITED)\b/gi)) {
+        const [, taskID, status] = match
+        if (!taskID.startsWith(`${s.acpSessionId}/`)) continue
+        (s.backgroundTasks ??= new Map()).set(taskID, status.toUpperCase() === "RUNNING")
+      }
+    }
     // ACP 有时先发完成状态，再发送展示所需的参数。
     const awaitingInput = snapshot.status === "completed" && (
       (snapshot.name === "update_steps" && nativeToolDisplay(snapshot).name !== "todowrite") ||

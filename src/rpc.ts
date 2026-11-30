@@ -91,6 +91,19 @@ export const AcpRpc = Rpc.define({
       input: sessionIdSchema,
       output: stateSchema,
     },
+    setTabOpen: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          windowID: { type: "string", minLength: 1 },
+          open: { type: "boolean" },
+        },
+        required: ["sessionID", "windowID", "open"],
+        additionalProperties: false,
+      },
+      output: { type: "object", additionalProperties: false },
+    },
     warmSession: {
       input: {
         type: "object",

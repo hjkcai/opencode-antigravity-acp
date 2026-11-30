@@ -297,7 +297,9 @@ const css = `
 }
 `
 
-type AcpSession = Pick<ComposerPillMenuProps["session"], "id" | "key" | "location" | "server">
+type AcpSession = Pick<ComposerPillMenuProps["session"], "id" | "key" | "location"> & {
+  readonly server: Pick<ComposerPillMenuProps["session"]["server"], "client">
+}
 type AcpDisplayState = AcpSessionState | null | undefined
 
 interface RpcCallOptions {
@@ -319,6 +321,7 @@ interface AcpRpcClient {
     options?: RpcCallOptions,
   ): Promise<AcpSessionState>
   resetSession(input: { readonly sessionID: string }, options?: RpcCallOptions): Promise<AcpSessionState>
+  setTabOpen(input: { readonly sessionID: string; readonly windowID: string; readonly open: boolean }, options?: RpcCallOptions): Promise<Record<string, never>>
   warmSession(input: { readonly sessionID?: string }, options?: RpcCallOptions): Promise<AcpSessionState>
   reloadModels(
     input: Record<string, never>,
@@ -344,6 +347,9 @@ export default Plugin.define({
     const requestGen = new Map<string, number>()
     const appliedGen = new Map<string, number>()
     const fetchStatePromises = new Map<string, Promise<void>>()
+    const windowID = globalThis.crypto.randomUUID()
+    const watchedTabs = new Map<string, { readonly tab: string; readonly session: AcpSession }>()
+    const tabRequests = new Map<string, Promise<void>>()
 
     const nextGen = (key: string): number => {
       const g = (requestGen.get(key) ?? 0) + 1
@@ -363,6 +369,59 @@ export default Plugin.define({
     const buildOpts = (session: AcpSession): RpcCallOptions => ({
       location: session.location,
       signal: ctx.signal,
+    })
+
+    const reportTab = (session: AcpSession, open: boolean, signal?: AbortSignal) => {
+      const key = session.key
+      const previous = tabRequests.get(key) ?? Promise.resolve()
+      const request = previous.then(async () => {
+        const timeout = AbortSignal.timeout(ERROR_BACKOFF_MS)
+        await getRpc(session).setTabOpen({ sessionID: session.id, windowID, open }, {
+          location: session.location,
+          signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+        })
+      }).catch(() => {})
+      tabRequests.set(key, request)
+      void request.then(() => {
+        if (tabRequests.get(key) === request) tabRequests.delete(key)
+      })
+    }
+
+    const forgetTabState = (key: string) => {
+      appliedGen.set(key, nextGen(key))
+      loaded.delete(key)
+      warmedSessions.delete(key)
+      failedAt.delete(key)
+      fetchStatePromises.delete(key)
+      clearTimeout(startingPollTimers.get(key))
+      startingPollTimers.delete(key)
+      startingPollAttempts.delete(key)
+      signals.get(key)?.[1](undefined)
+    }
+
+    createEffect(() => {
+      const tabs = new Set(ctx.tabs.list().map((tab) => tab.key))
+      const sessions = ctx.sessions.list()
+      for (const ref of sessions) {
+        if (!tabs.has(ref.tab) || !ref.location || ref.pending) continue
+        const location = ref.location
+        const client = ref.server.client
+        const previous = watchedTabs.get(ref.key)
+        const priorLocation = previous?.session.location
+        const moved = priorLocation?.directory !== location.directory || priorLocation?.workspaceID !== location.workspaceID
+        if (previous?.tab === ref.tab && !moved && previous.session.server.client === client) continue
+        // The closed tab's ref may lose its location before the RPC is sent.
+        const session = { id: ref.id, key: ref.key, location, server: { client } }
+        if (previous && moved) reportTab(previous.session, false, ctx.signal)
+        watchedTabs.set(ref.key, { tab: ref.tab, session })
+        reportTab(session, true, ctx.signal)
+      }
+      for (const [key, entry] of watchedTabs) {
+        if (tabs.has(entry.tab)) continue
+        watchedTabs.delete(key)
+        reportTab(entry.session, false, ctx.signal)
+        untrack(() => forgetTabState(key))
+      }
     })
 
     const updateSessionState = (session: AcpSession, next: AcpSessionState, gen: number) => {
@@ -444,10 +503,17 @@ export default Plugin.define({
       }
       warmedSessions.add(key)
       const gen = nextGen(key)
-      void getRpc(session)
-        .warmSession({ sessionID: session.id }, buildOpts(session))
-        .then((next: AcpSessionState) => {
-          if (ctx.signal.aborted) return
+      void Promise.resolve(tabRequests.get(key))
+        .then(() => {
+          if (ctx.signal.aborted || !warmedSessions.has(key)) return
+          return getRpc(session).warmSession({ sessionID: session.id }, buildOpts(session))
+        })
+        .then((next) => {
+          if (!next || ctx.signal.aborted || !warmedSessions.has(key)) return
+          if (gen < (appliedGen.get(key) ?? 0)) {
+            if (watchedTabs.has(key)) void fetchState(session, true)
+            return
+          }
           if (!next.starting && !next.connected) {
             // Quiet no-op (circuit open / disposed): allow a later retry.
             warmedSessions.delete(key)
@@ -862,6 +928,8 @@ export default Plugin.define({
     )
 
     return () => {
+      for (const { session } of watchedTabs.values()) reportTab(session, false)
+      watchedTabs.clear()
       signals.clear()
       loaded.clear()
       failedAt.clear()
