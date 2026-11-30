@@ -1009,8 +1009,8 @@ describe("SessionBridgeManager native ACP tool results", () => {
       { sessionUpdate: "tool_call_update", toolCallId: "edit", status: "failed", rawOutput: { error: "Replacement is missing" } },
     ])
     const call = parts.find((p) => p.type === "tool-call")
-    expect(call).toMatchObject({ toolName: "acp_edit_file", providerExecuted: true })
-    expect(JSON.parse(call.input)).toEqual(rawInput)
+    expect(call).toMatchObject({ toolName: "Tool", providerExecuted: true })
+    expect(JSON.parse(call.input)).toEqual({ Name: "edit_file" })
     const details = parts.filter((p) => p.type === "reasoning-delta").map((p) => p.delta)
     expect(details).toHaveLength(1)
     expect(details[0]).toContain("<details>\n<summary>edit_file (failed)</summary>")
@@ -1070,12 +1070,16 @@ describe("SessionBridgeManager native ACP tool results", () => {
 
     const results = parts.filter((p) => p.type === "tool-result")
     expect(results.map((p) => [p.toolName, p.isError])).toEqual([
-      ["acp_update_steps", true],
-      ["acp_update_steps", false],
-      ["acp_update_steps", true],
+      ["Tool", true],
+      ["Tool", false],
+      ["Tool", true],
     ])
     expect(results[0].result).toBe("steps must not be empty")
-    expect(parts.filter((p) => p.type === "tool-call").map((p) => p.toolName)).toEqual(results.map((p) => p.toolName))
+    expect(parts.filter((p) => p.type === "tool-call").map((p) => [p.toolName, JSON.parse(p.input)])).toEqual([
+      ["Tool", { Name: "update_steps" }],
+      ["Tool", { Name: "update_steps" }],
+      ["Tool", { Name: "update_steps" }],
+    ])
   })
 
   test("formats unknown ACP tools as display-only blocks and keeps media", async () => {
@@ -1089,8 +1093,8 @@ describe("SessionBridgeManager native ACP tool results", () => {
     ])
 
     const call = parts.find((p) => p.type === "tool-call")
-    expect(call).toMatchObject({ toolName: "acp_editor_render", providerExecuted: true, dynamic: true })
-    expect(JSON.parse(call.input)).toEqual({ description: "Render <preview> & check", value: ["screen"] })
+    expect(call).toMatchObject({ toolName: "Tool", providerExecuted: true, dynamic: true })
+    expect(JSON.parse(call.input)).toEqual({ Name: "editor/render" })
     expect(parts.find((p) => p.type === "tool-result").result).toEqual({ type: "content", value: [
       { type: "text", text: JSON.stringify(rawOutput, null, 2) },
       { type: "file", mime: "image/png", uri: "data:image/png;base64,AQID" },
@@ -1100,6 +1104,21 @@ describe("SessionBridgeManager native ACP tool results", () => {
     expect(details).toContain("<summary>Render &lt;preview&gt; &amp; check (completed)</summary>")
     expect(details).toContain(`**Arguments**\n\n\`\`\`json\n${JSON.stringify(["screen"], null, 2)}\n\`\`\``)
     expect(details).toContain(`**Result**\n\n\`\`\`text\n${JSON.stringify(rawOutput, null, 2)}\n[image/png]\nACP session: child_1\n\`\`\``)
+  })
+
+  test("rewrites completed Run titles in thinking details to Ran without status suffix", async () => {
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", toolCallId: "ok", name: "manage_subagents", title: "Run manage_subagents", status: "completed", rawInput: { Action: "list" } },
+      { sessionUpdate: "tool_call", toolCallId: "lower", name: "manage_task", title: "run manage_task", status: "completed", rawInput: { Action: "list" } },
+      { sessionUpdate: "tool_call", toolCallId: "fail", name: "manage_task", title: "Run manage_task", status: "failed", rawOutput: "denied" },
+      { sessionUpdate: "tool_call", toolCallId: "running", name: "custom_tool", title: "Running checks", status: "completed" },
+    ])
+    const details = parts.filter((part) => part.type === "reasoning-delta").map((part) => part.delta)
+    expect(details).toHaveLength(4)
+    expect(details[0]).toContain("<summary>Ran manage_subagents</summary>")
+    expect(details[1]).toContain("<summary>ran manage_task</summary>")
+    expect(details[2]).toContain("<summary>Run manage_task (failed)</summary>")
+    expect(details[3]).toContain("<summary>Running checks (completed)</summary>")
   })
 
   test("shows MCP with a single Name field and keeps arguments and results in foldable details", async () => {
@@ -1115,10 +1134,11 @@ describe("SessionBridgeManager native ACP tool results", () => {
     ])
 
     const calls = parts.filter((part) => part.type === "tool-call")
-    expect(calls.map((part) => part.toolName)).toEqual(["MCP", "MCP", "acp_call_mcp_tool"])
+    expect(calls.map((part) => part.toolName)).toEqual(["MCP", "MCP", "Tool"])
     expect(calls[0]).toMatchObject({ providerExecuted: true, dynamic: true })
     expect(JSON.parse(calls[0].input)).toEqual({ Name: "gongfeng.create_merge_request" })
     expect(JSON.parse(calls[1].input)).toEqual({ Name: "gongfeng.update_merge_request" })
+    expect(JSON.parse(calls[2].input)).toEqual({ Name: "call_mcp_tool" })
     const results = parts.filter((part) => part.type === "tool-result")
     expect(results.map((part) => [part.toolCallId, part.toolName])).toEqual(calls.map((part) => [part.toolCallId, part.toolName]))
     expect(results[0].result).toEqual({ type: "content", value: [{ type: "text", text: JSON.stringify(rawOutput, null, 2) }] })
@@ -1154,8 +1174,8 @@ describe("SessionBridgeManager native ACP tool results", () => {
       ] },
     ])
     expect(parts.filter((p) => p.type === "tool-call").map((p) => [p.toolName, JSON.parse(p.input)])).toEqual([
-      ["acp_write_to_file", { path: "/project/empty.txt", content: "" }],
-      ["acp_task", { description: "Inspect notes" }],
+      ["Tool", { Name: "write_to_file" }],
+      ["Tool", { Name: "task" }],
     ])
     const details = parts.filter((p) => p.type === "reasoning-delta").map((p) => p.delta)
     expect(details).toHaveLength(2)

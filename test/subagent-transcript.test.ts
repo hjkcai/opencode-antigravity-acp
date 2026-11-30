@@ -178,11 +178,11 @@ test.skipIf(process.platform !== "linux")("replays MCP and generic ACP tool deta
     const calls = parts.filter((part) => part.type === "tool-call")
     expect(calls).toMatchObject([
       { toolName: "MCP", input: JSON.stringify({ Name: qualifiedName }), providerExecuted: true },
-      { toolName: "acp_manage_task", providerExecuted: true },
+      { toolName: "Tool", input: JSON.stringify({ Name: "manage_task" }), providerExecuted: true },
     ])
     expect(parts.filter((part) => part.type === "tool-result")).toMatchObject([
       { toolName: "MCP", isError: false },
-      { toolName: "acp_manage_task", isError: false },
+      { toolName: "Tool", isError: false },
     ])
     const details = parts.filter((part) => part.type === "reasoning-delta").map((part) => part.delta)
     expect(details).toHaveLength(2)
@@ -196,6 +196,115 @@ test.skipIf(process.platform !== "linux")("replays MCP and generic ACP tool deta
     await rm(brain, { recursive: true })
   }
 })
+
+test.skipIf(process.platform !== "linux")("defers update_steps until completion so subagents render native todowrite", async () => {
+  const brain = await mkdtemp(join(tmpdir(), "agy-subagent-steps-"))
+  const controller = new AbortController()
+  const callID = "call_steps"
+  const log = join(brain, CHILD, ".system_generated", "logs", "transcript.jsonl")
+  const stepsArg = [
+    { status: "done", title: "Inspect layout" },
+    { status: "in_progress", title: "Write report" },
+  ]
+  const plannerStep = {
+    step_index: 1,
+    type: "PLANNER_RESPONSE",
+    status: "DONE",
+    thinking: "Updating checklist.",
+    tool_calls: [{ name: "update_steps", args: { steps: stepsArg } }],
+  }
+  try {
+    const childData = join(brain, CHILD, ".system_generated")
+    await writeJson(join(brain, PARENT, ".system_generated", "subagents", `${CHILD}.json`), {
+      conversationId: CHILD,
+      subagentDescriptor: { role: LAUNCH.Role, typeName: LAUNCH.TypeName },
+    })
+    await writeJson(join(childData, "messages", MAIL), {
+      sender: PARENT, recipient: CHILD, content: LAUNCH.Prompt,
+      sourceMetadata: { tool: { conversationId: PARENT, toolCall: { name: "invoke_subagent", id: callID } } },
+    })
+    await writeSteps(log, [
+      plannerStep,
+      { step_index: 2, type: "GENERIC", status: "RUNNING" },
+    ])
+    const reader = subagentTranscriptStream(brain, { parentID: PARENT, callID, launches: subagentLaunches(LAUNCH), index: 0 }, controller.signal).getReader()
+    const observed = []
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) throw new Error("Transcript stopped before thinking finished")
+      observed.push(value)
+      if (value.type === "reasoning-end") break
+    }
+    // 运行中的 update_steps 不提前作为 acp_update_steps 发出。
+    expect(observed.filter((part) => part.type === "tool-call")).toHaveLength(0)
+
+    await writeSteps(log, [
+      plannerStep,
+      { step_index: 2, type: "GENERIC", status: "DONE", content: "OK" },
+      { step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", content: "Updated" },
+    ])
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      observed.push(value)
+    }
+    expect(observed.filter((part) => part.type === "tool-call")).toMatchObject([
+      {
+        toolName: "todowrite",
+        providerExecuted: true,
+        input: JSON.stringify({
+          todos: [
+            { content: "Inspect layout", status: "completed" },
+            { content: "Write report", status: "in_progress" },
+          ],
+        }),
+      },
+    ])
+    expect(observed.filter((part) => part.type === "tool-result")).toMatchObject([
+      { toolName: "todowrite", isError: false },
+    ])
+    expect(observed.filter((part) => part.type === "reasoning-delta").map((part) => part.delta)).toEqual(["Updating checklist."])
+  } finally {
+    controller.abort()
+    await rm(brain, { recursive: true })
+  }
+}, 8_000)
+
+test.skipIf(process.platform !== "linux")("recovers full parent report from mailbox and decodes truncated send_message args", async () => {
+  const brain = await mkdtemp(join(tmpdir(), "agy-subagent-report-"))
+  const callID = "call_report"
+  const fullReport = "### Report\n\n- Line 1\n- Line 2\n- Complete ending"
+  const truncatedArg = '"### Report\\n\\n- Line 1\\n- Line 2\n<truncated 424 bytes>'
+  try {
+    const childData = join(brain, CHILD, ".system_generated")
+    await writeJson(join(brain, PARENT, ".system_generated", "subagents", `${CHILD}.json`), {
+      conversationId: CHILD,
+      subagentDescriptor: { role: LAUNCH.Role, typeName: LAUNCH.TypeName },
+    })
+    await writeJson(join(childData, "messages", MAIL), {
+      sender: PARENT, recipient: CHILD, content: LAUNCH.Prompt,
+      sourceMetadata: { tool: { conversationId: PARENT, toolCall: { name: "invoke_subagent", id: callID } } },
+    })
+    await writeJson(join(brain, PARENT, ".system_generated", "messages", FINISHED_MAIL), {
+      sender: CHILD, recipient: PARENT, content: fullReport,
+      sourceMetadata: { tool: { conversationId: CHILD, stepIndex: 2, toolCall: { name: "send_message" } } },
+    })
+    await writeSteps(join(childData, "logs", "transcript.jsonl"), [
+      { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [
+        { name: "send_message", args: { Recipient: JSON.stringify(PARENT), Message: truncatedArg } },
+      ] },
+      { step_index: 2, type: "GENERIC", status: "DONE", content: "Sent" },
+    ])
+    const parts = await Array.fromAsync(subagentTranscriptStream(brain, { parentID: PARENT, callID, launches: subagentLaunches(LAUNCH), index: 0 }, new AbortController().signal))
+    expect(parts.filter((part) => part.type === "text-delta").map((part) => part.delta)).toEqual([fullReport])
+    const details = parts.filter((part) => part.type === "reasoning-delta").map((part) => part.delta).join("")
+    // 即使在思考块详情里，被截断的参数也不应保留开头孤引号与未解码的字面 \n。
+    expect(details).toContain("### Report\\n\\n- Line 1\\n- Line 2\\n<truncated 424 bytes>")
+    expect(details).not.toContain('\\"### Report')
+  } finally {
+    await rm(brain, { recursive: true })
+  }
+}, 15_000)
 
 async function writeJson(path: string, value: unknown): Promise<void> {
   await mkdir(dirname(path), { recursive: true })
