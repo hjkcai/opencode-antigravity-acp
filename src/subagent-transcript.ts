@@ -107,6 +107,30 @@ export function isNativeSubagentParent(id: string): boolean {
   return NATIVE_SESSION_ID.test(id)
 }
 
+export async function readBackgroundTaskUpdates(brain: string, sessionID: string, startedAt: number): Promise<ReadonlyMap<string, boolean>> {
+  const updates = new Map<string, boolean>()
+  if (!isNativeSubagentParent(sessionID)) return updates
+  const root = await openBrain(brain)
+  if (!root) return updates
+  try {
+    const mailbox = [sessionID, ".system_generated", "messages"]
+    for (const file of await managedEntries(root, mailbox)) {
+      if (!file.endsWith(".json") || !NATIVE_SESSION_ID.test(file.slice(0, -5))) continue
+      const message = object(await managedJson(root, [...mailbox, file]))
+      const taskID = nonempty(message.sender)
+      const content = nonempty(message.content)
+      if (!taskID?.startsWith(`${sessionID}/task-`) || message.recipient !== sessionID || !content) continue
+      const timestamp = typeof message.timestamp === "string" ? Date.parse(message.timestamp) : NaN
+      if (timestamp < startedAt) continue
+      if (content.startsWith(`Task id "${taskID}" finished with result:`)) updates.set(taskID, false)
+      if (content.startsWith("Background command is still running") && !updates.has(taskID)) updates.set(taskID, true)
+    }
+    return updates
+  } finally {
+    await root.close()
+  }
+}
+
 export function subagentTranscriptStream(brain: string, source: SubagentSource, signal: AbortSignal, onClose: () => void = () => {}, replay?: SubagentReplay): ReadableStream<LanguageModelV3StreamPart> {
   const controller = new AbortController()
   const parts = followTranscript(brain, source, AbortSignal.any([controller.signal, signal]), replay)

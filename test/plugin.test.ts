@@ -2757,6 +2757,96 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     await bridge.disposeAll()
   })
 
+  test("closing the last tab reclaims the process and reopening resumes its AGY session", async () => {
+    const processes: ReturnType<typeof makeIdleFakeProc>[] = []
+    const resumed: string[] = []
+    const sessionID = "ses_tab_reclaim"
+    const ctx = makeMockCtx()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      createProc: () => {
+        const proc = makeIdleFakeProc()
+        proc.resumeSession = async ({ sessionId }: { sessionId: string }) => {
+          resumed.push(sessionId)
+          return { sessionId }
+        }
+        processes.push(proc)
+        return proc
+      },
+    })
+    try {
+      bridge.setTabOpen(sessionID, "window-1", true)
+      bridge.setTabOpen(sessionID, "window-2", true)
+      await bridge.warmSession(sessionID)
+      await waitFor(() => bridge.getState(sessionID).connected)
+      const acpSessionID = bridge.getState(sessionID).acpSessionId
+      bridge.setTabOpen(sessionID, "window-1", false)
+      await Bun.sleep(1100)
+      expect(processes[0].disposed).toBe(false)
+
+      bridge.setTabOpen(sessionID, "window-2", false)
+      bridge.setTabOpen(sessionID, "window-1", true)
+      await Bun.sleep(1100)
+      expect(processes[0].disposed).toBe(false)
+
+      bridge.setTabOpen(sessionID, "window-1", false)
+      await waitFor(() => processes[0].disposed)
+      expect(await Effect.runPromise(ctx.storage.get(`antigravity-acp:session:${sessionID}`))).toBe(acpSessionID)
+      bridge.setTabOpen(sessionID, "window-1", true)
+      await bridge.warmSession(sessionID)
+      await waitFor(() => bridge.getState(sessionID).connected)
+      expect(resumed).toEqual([acpSessionID])
+      expect(processes).toHaveLength(2)
+    } finally {
+      await bridge.disposeAll()
+    }
+  }, 10_000)
+
+  test("tab reclamation waits for both the ACP turn and a background command to finish", async () => {
+    const sessionID = "ses_tab_background"
+    const acpSessionID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    const taskID = `${acpSessionID}/task-42`
+    const brain = fs.mkdtempSync(path.join(os.tmpdir(), "acp-tab-background-"))
+    const mailbox = path.join(brain, acpSessionID, ".system_generated", "messages")
+    fs.mkdirSync(mailbox, { recursive: true })
+    const recordTask = (id: string, content: string) => fs.writeFileSync(path.join(mailbox, `${id}.json`), JSON.stringify({ sender: taskID, recipient: acpSessionID, content }))
+    let finishTurn!: () => void
+    const pendingTurn = new Promise<void>((resolve) => { finishTurn = resolve })
+    const proc = makeIdleFakeProc(async () => {
+      await pendingTurn
+      return { stopReason: "end_turn" }
+    })
+    proc.newSession = async () => ({ sessionId: acpSessionID })
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      createProc: () => proc,
+      subagentBrain: brain,
+    })
+    try {
+      bridge.setTabOpen(sessionID, "window", true)
+      const result = await bridge.createLanguageModel("gemini-4-neon").doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Run the task" }] }],
+        headers: { "x-opencode-session-id": sessionID },
+      })
+      const parts = readAllParts(result.stream)
+      bridge.setTabOpen(sessionID, "window", false)
+      await Bun.sleep(1100)
+      expect(proc.disposed).toBe(false)
+
+      recordTask("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "Background command is still running after 120s")
+      finishTurn()
+      await parts
+      await Bun.sleep(1100)
+      expect(proc.disposed).toBe(false)
+
+      recordTask("cccccccc-cccc-cccc-cccc-cccccccccccc", `Task id "${taskID}" finished with result: Command exited with code 0.`)
+      await waitFor(() => proc.disposed)
+      expect(bridge.getState(sessionID).acpSessionId).toBe(acpSessionID)
+    } finally {
+      finishTurn()
+      await bridge.disposeAll()
+      fs.rmSync(brain, { recursive: true, force: true })
+    }
+  }, 10_000)
+
   test("finding 4: warm-installed fresh session triggers text handoff on first turn", async () => {
     const SESSION_ID = "ses-handoff-warm"
     const ctx = makeMockCtx({ [`antigravity-acp:session:${SESSION_ID}`]: "acp-stale" })
