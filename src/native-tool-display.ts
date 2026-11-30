@@ -2,6 +2,7 @@ import { posix } from "node:path"
 import type { AcpSessionUpdate } from "./acp-client.js"
 
 export const ACP_MCP_CALL = "call_mcp_tool"
+export const ACP_GENERIC_TOOL = "Tool"
 const MCP_NAME = /^[a-zA-Z0-9_.-]+$/
 
 const TOOL_ALIASES = {
@@ -44,7 +45,7 @@ interface AcpDiff {
 
 type DisplayContent = { type: "text"; text: string } | { type: "file"; uri: string; mime: string; name?: string }
 type DisplayResult = string | { type: "content"; value: DisplayContent[] }
-type ToolDisplay = { name: string; input: Record<string, unknown>; usesDiff?: boolean; mcp?: { name: string; args: unknown } }
+type ToolDisplay = { name: string; input: Record<string, unknown>; usesDiff?: boolean; mcp?: { name: string; args: unknown }; generic?: { name: string; args?: unknown } }
 
 export function mergeToolUpdate(previous: AcpSessionUpdate | undefined, update: AcpSessionUpdate): AcpSessionUpdate {
   const rawInput = update.rawInput === undefined ? update.args : update.rawInput
@@ -101,16 +102,12 @@ export function nativeToolDisplay(update: AcpSessionUpdate, diff?: AcpDiff): Too
   }
 
   const genericName = name || kind?.replace(/[^a-z0-9_]+/g, "_") || "tool"
-  const todo = ["todowrite", "todo_write", "update_todos"].includes(genericName)
+  const displayName = update.name?.trim() || genericName
   return {
-    name: todo ? "acp_todowrite" : `acp_${genericName}`,
-    input: {
-      ...emptyWrite,
-      description: update.title,
-      locations: Array.isArray(update.locations) && update.locations.length ? update.locations : undefined,
-      ...(raw == null || (typeof raw === "object" && !Array.isArray(raw)) ? record(raw) : { value: raw }),
-    },
+    name: ACP_GENERIC_TOOL,
+    input: { Name: displayName },
     usesDiff,
+    generic: { name: displayName, args: emptyWrite },
   }
 }
 
@@ -137,10 +134,12 @@ export function nativeToolOutput(update: AcpSessionUpdate, name: string, isError
   const rawItems = Array.isArray(raw) ? raw : output.files ?? output.matches ?? output.results
   const list = Array.isArray(rawItems) && rawItems.every((item) => typeof item === "string") ? rawItems.join("\n") : undefined
   const args = record(update.rawInput)
-  const plan = /^acp_(create|write)_plan$/.test(name) ? text(args, "plan", "Plan", "content", "Content") : undefined
-  const todos = name === "acp_todowrite" ? formatTodos(args.todos ?? args.Todos) : undefined
+  const rawName = normalizedToolName(update.name)
+  const generic = name === ACP_GENERIC_TOOL || name.startsWith("acp_")
+  const plan = generic && /^(create|write)_plan$/.test(rawName ?? "") ? text(args, "plan", "Plan", "content", "Content") : undefined
+  const todos = generic && ["todowrite", "todo_write", "update_todos"].includes(rawName ?? "") ? formatTodos(args.todos ?? args.Todos) : undefined
   const steps = name === "todowrite" ? rawJson(args.steps) : undefined
-  if (name.startsWith("acp_") || normalizedToolName(update.name) === ACP_MCP_CALL) {
+  if (generic || rawName === ACP_MCP_CALL) {
     const onlyText = rawText !== undefined && Object.keys(output).length === 1
     appendText(content, typeof raw === "string" || onlyText ? rawText : rawJson(raw))
   } else {
@@ -174,16 +173,17 @@ export function nativeToolResultText(result: DisplayResult): string {
 }
 
 export function nativeToolDetails(update: AcpSessionUpdate, display: ToolDisplay, result: DisplayResult, isError: boolean): string {
-  const title = escapeSummary(display.mcp?.name ?? update.title ?? update.name ?? display.name)
+  const title = escapeSummary(display.mcp?.name ?? update.title ?? update.name ?? display.generic?.name ?? display.name)
   const args = display.mcp
     ? display.mcp.args
-    : display.name.startsWith("acp_")
-      ? update.rawInput ?? update.args ?? (display.usesDiff ? display.input : undefined)
+    : display.generic
+      ? update.rawInput ?? update.args ?? display.generic.args
       : display.input
   const rawOutput = nativeToolResultText(result)
   // 非 MCP 工具沿用旧行为，过滤 nativeToolOutput 填入的 "Completed" 占位；MCP 详情保持与旧版逐字节一致。
   const output = display.mcp ? rawOutput : (isError || rawOutput !== (update.title ?? "Completed") ? rawOutput : "")
-  const sections = [`<details>\n<summary>${title} (${isError ? "failed" : "completed"})</summary>`]
+  const summary = detailSummary(title, isError, Boolean(display.mcp))
+  const sections = [`<details>\n<summary>${summary}</summary>`]
   if (args !== undefined) sections.push(`**Arguments**\n\n${fencedCode(JSON.stringify(args, null, 2), "json")}`)
   if (output) sections.push(`**${isError ? "Error" : "Result"}**\n\n${fencedCode(output, "text")}`)
   sections.push("</details>")
@@ -196,6 +196,11 @@ export function nativeEditInput(diff: AcpDiff): Record<string, unknown> {
 
 function normalizedToolName(name: string | undefined): string | undefined {
   return name?.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().replace(/[^a-z0-9_]+/g, "_")
+}
+
+function detailSummary(title: string, isError: boolean, mcp: boolean): string {
+  if (!mcp && !isError && /^run\s/i.test(title)) return title.replace(/^(r)un(?=\s)/i, (_, r) => `${r}an`)
+  return `${title} (${isError ? "failed" : "completed"})`
 }
 
 function escapeSummary(value: string): string {

@@ -2546,7 +2546,7 @@ export class SessionBridgeManager {
     }
 
     // OpenCode 的通用工具行只显示部分参数，完整详情放在思考块里。
-    if (display.mcp || (name.startsWith("acp_") && (!message || isError))) {
+    if (display.mcp || (display.generic && (!message || isError))) {
       this.emitReasoning(turn, nativeToolDetails(update, display, result, isError))
     }
   }

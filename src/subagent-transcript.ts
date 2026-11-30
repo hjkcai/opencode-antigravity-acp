@@ -139,7 +139,7 @@ export function subagentTranscriptStream(brain: string, source: SubagentSource, 
 
 async function* followTranscript(brain: string, source: SubagentSource, signal: AbortSignal, replay?: SubagentReplay): AsyncGenerator<LanguageModelV3StreamPart> {
   yield { type: "stream-start", warnings: [] }
-  const openedTools = new Map<string, ReturnType<typeof nativeToolDisplay>>()
+  const openedTools = new Map<string, ReturnType<typeof nativeToolDisplay> | undefined>()
   let root: FileHandle | undefined
   let finishReason = "acp_subagent_transcript"
   try {
@@ -151,7 +151,7 @@ async function* followTranscript(brain: string, source: SubagentSource, signal: 
     } else {
       let lastChange = Date.now()
       let stamp: string | undefined
-      let terminal: { at: number; id?: string; text?: string } | undefined
+      let terminal: { at: number; id?: string; text?: string; stepIndex?: number } | undefined
       let steps: readonly Step[] = []
       let revision = ""
       const publishedResponses = new Set<number>()
@@ -178,7 +178,12 @@ async function* followTranscript(brain: string, source: SubagentSource, signal: 
         }
         if (terminal && Date.now() >= terminal.at) {
           if (terminal.id === "transcript_error") finishReason = "acp_subagent_error"
-          if (terminal.id && terminal.text) yield* textParts(terminal.id, terminal.text, replay?.text.get(terminal.id))
+          if (terminal.id && terminal.text) {
+            const text = terminal.id === "parent_report" && terminal.stepIndex !== undefined
+              ? await readParentReport(root, source.parentID, child, terminal.stepIndex) ?? terminal.text
+              : terminal.text
+            yield* textParts(terminal.id, text, replay?.text.get(terminal.id))
+          }
           break
         }
         await delay(POLL_MS, undefined, { signal, ref: false })
@@ -197,8 +202,9 @@ async function* followTranscript(brain: string, source: SubagentSource, signal: 
   } finally {
     await root?.close().catch(() => {})
   }
-  for (const [toolCallId, { name: toolName }] of openedTools) {
-    yield { type: "tool-result", toolCallId, toolName, result: "Antigravity did not record a final result for this tool call.", isError: true }
+  for (const [toolCallId, display] of openedTools) {
+    if (!display) continue
+    yield { type: "tool-result", toolCallId, toolName: display.name, result: "Antigravity did not record a final result for this tool call.", isError: true }
   }
   yield { type: "finish", finishReason: { unified: "stop", raw: finishReason }, usage: EMPTY_USAGE }
 }
@@ -284,7 +290,7 @@ async function waitForChild(root: FileHandle, source: SubagentSource, signal: Ab
   } while (Date.now() < deadline)
 }
 
-function* projectSteps(steps: readonly Step[], published: Set<number>, opened: Map<string, ReturnType<typeof nativeToolDisplay>>, finishedTasks: ReadonlyMap<number, TaskResult>, replay?: SubagentReplay): Generator<LanguageModelV3StreamPart> {
+function* projectSteps(steps: readonly Step[], published: Set<number>, opened: Map<string, ReturnType<typeof nativeToolDisplay> | undefined>, finishedTasks: ReadonlyMap<number, TaskResult>, replay?: SubagentReplay): Generator<LanguageModelV3StreamPart> {
   for (let position = 0; position < steps.length; position++) {
     const step = steps[position]
     if (step.type !== "PLANNER_RESPONSE" || step.status !== "DONE") continue
@@ -306,17 +312,26 @@ function* projectSteps(steps: readonly Step[], published: Set<number>, opened: M
       const done = result?.status === "DONE" || Boolean(finished)
       const update = { sessionUpdate: "tool_call", name: tool.name, rawInput: tool.args, status: failed ? "failed" : done ? "completed" : "in_progress" }
       if (first) {
-        const display = nativeToolDisplay(update)
-        opened.set(id, display)
-        yield { type: "tool-call", toolCallId: id, toolName: display.name, input: JSON.stringify(display.input), providerExecuted: true, dynamic: true }
+        // update_steps 仅在完成态映射为原生 todowrite，与主会话保持一致。
+        if (tool.name === "update_steps" && !failed && !done) {
+          opened.set(id, undefined)
+        } else {
+          const display = nativeToolDisplay(update)
+          opened.set(id, display)
+          yield { type: "tool-call", toolCallId: id, toolName: display.name, input: JSON.stringify(display.input), providerExecuted: true, dynamic: true }
+        }
       }
-      const display = opened.get(id)
-      if (display && (failed || done)) {
+      if (opened.has(id) && (failed || done)) {
+        const existing = opened.get(id)
         opened.delete(id)
+        const display = existing ?? nativeToolDisplay(update)
+        if (!existing) {
+          yield { type: "tool-call", toolCallId: id, toolName: display.name, input: JSON.stringify(display.input), providerExecuted: true, dynamic: true }
+        }
         const { name } = display
         const output = nativeToolOutput({ ...update, rawOutput: finished?.text ?? result?.error ?? result?.text }, name, failed)
         // 工具只回放记录，OpenCode 不会再次执行。
-        if (display.mcp || name.startsWith("acp_")) {
+        if (display.mcp || display.generic) {
           yield* reasoningParts(`${id}_details`, nativeToolDetails(update, display, output, failed), replay?.text)
         }
         yield { type: "tool-result", toolCallId: id, toolName: name, result: output, isError: failed, providerMetadata: { [ACP_PROVIDER_ID]: { acpTranscriptToolFinal: true } } }
@@ -333,7 +348,7 @@ function* reasoningParts(id: string, text: string, replay?: SubagentReplay["text
   yield { type: "reasoning-end", id }
 }
 
-function transcriptEnding(steps: readonly Step[], toolsRunning: boolean, parent: string, child: string): { at: number; id?: string; text?: string } | undefined {
+function transcriptEnding(steps: readonly Step[], toolsRunning: boolean, parent: string, child: string): { at: number; id?: string; text?: string; stepIndex?: number } | undefined {
   const last = steps.at(-1)
   if (last?.type === "ERROR_MESSAGE" && last.status !== "RUNNING") {
     return { at: Date.now() + FINISH_GRACE_MS, id: "transcript_error", text: last.error ?? last.text ?? "Antigravity reported a subagent error." }
@@ -350,11 +365,25 @@ function transcriptEnding(steps: readonly Step[], toolsRunning: boolean, parent:
     const text = report?.name === "send_message" && report.args.Recipient === parent && nonempty(report.args.Message)
     if (text) {
       // 有些子代理只向父会话发送报告。先等可能出现的独立文本回复。
-      return { at: Date.now() + REPORT_GRACE_MS, id: "parent_report", text }
+      return { at: Date.now() + REPORT_GRACE_MS, id: "parent_report", text, stepIndex: last.index }
     }
   }
   if (notification) {
     return { at: Date.now() + NOTIFICATION_GRACE_MS, id: "transcript_status", text: "Antigravity recorded the tool result without a later subagent reply." }
+  }
+}
+
+async function readParentReport(root: FileHandle, parent: string, child: string, stepIndex: number): Promise<string | undefined> {
+  if (!NATIVE_SESSION_ID.test(parent) || !NATIVE_SESSION_ID.test(child)) return
+  const mailbox = [parent, ".system_generated", "messages"]
+  for (const file of await managedEntries(root, mailbox)) {
+    if (!file.endsWith(".json") || !NATIVE_SESSION_ID.test(file.slice(0, -5))) continue
+    const message = object(await managedJson(root, [...mailbox, file]))
+    const tool = object(object(message.sourceMetadata).tool)
+    if (message.sender !== child || message.recipient !== parent) continue
+    if (tool.conversationId !== child || object(tool.toolCall).name !== "send_message" || tool.stepIndex !== stepIndex) continue
+    const content = nonempty(message.content)
+    if (content) return content
   }
 }
 
@@ -386,7 +415,7 @@ function parseTranscript(text: string): Step[] {
     const tools = Array.isArray(row.tool_calls) ? row.tool_calls.flatMap((value: unknown) => {
       const tool = object(value)
       if (typeof tool.name !== "string") return []
-      const args = Object.fromEntries(Object.entries(object(tool.args)).map(([key, value]) => [key, typeof value === "string" ? parseJson(value) ?? value : value]))
+      const args = Object.fromEntries(Object.entries(object(tool.args)).map(([key, value]) => [key, typeof value === "string" ? decodeTranscriptArg(value) : value]))
       return [{ name: tool.name, args }]
     }) : []
     rows.set(row.step_index, { index: row.step_index, type: row.type, status: row.status, text: nonempty(row.content), thinking: nonempty(row.thinking), error: nonempty(row.error), tools })
@@ -470,6 +499,20 @@ function object(value: unknown): Record<string, unknown> {
 
 function nonempty(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value : undefined
+}
+
+function decodeTranscriptArg(value: string): unknown {
+  const parsed = parseJson(value)
+  if (parsed !== undefined) return parsed
+  // 紧凑版 transcript.jsonl 截断超长字符串参数后会破坏闭合引号，还原其中已转义的换行与符号。
+  const match = /^"([\s\S]*?)(\r?\n?<truncated \d+ bytes>)$/.exec(value)
+  if (!match) return value
+  const body = match[1].replace(/\\(u[0-9a-fA-F]{4}|["\\/bfnrt])/g, (seq, code: string) => {
+    if (code.startsWith("u")) return String.fromCharCode(Number.parseInt(code.slice(1), 16))
+    const escapes: Record<string, string> = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" }
+    return escapes[code] ?? seq
+  })
+  return `${body}\n${match[2].trim()}`
 }
 
 function parseJson(value: string): unknown {
