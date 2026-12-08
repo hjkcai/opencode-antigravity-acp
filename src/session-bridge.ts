@@ -2918,7 +2918,7 @@ export class SessionBridgeManager {
       options.abortSignal?.throwIfAborted()
       await this.applyModelTarget(s, proc, acpSessionId, modelID, variant)
       if (this.disposed) throw new PluginDisposedError()
-      const prompt = buildTextOnlyHandoffPromptBlocks(options.prompt)
+      const prompt = buildTextOnlyHandoffPromptBlocks(options.prompt, { openCodeSessionID: options.headers?.["x-opencode-session-id"] })
       const turn: ActiveTurn = {
         bufferedParts: [],
         partSeq: 0,
@@ -3300,7 +3300,11 @@ export class SessionBridgeManager {
         }
         const promptBlocks =
           needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
-            ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000, currentUsers: inputs.length > 0 ? inputs.map(({ message }) => message) : undefined })
+            ? buildTextOnlyHandoffPromptBlocks(options.prompt, {
+              currentUsers: inputs.length > 0 ? inputs.map(({ message }) => message) : undefined,
+              openCodeSessionID: hdrs["x-opencode-session-id"],
+              hasOpenCodeMcp: s.codeModeEnabled && s.contextSnapshot?.mcpSafeToOriginal.has("skill") && s.contextSnapshot.mcpSafeToOriginal.has("execute"),
+            })
             : inputs.length > 0 ? inputs.flatMap(({ message }) => buildThinAcpPromptBlocks([message])) : buildThinAcpPromptBlocks(options.prompt)
 
         const turn: ActiveTurn = {

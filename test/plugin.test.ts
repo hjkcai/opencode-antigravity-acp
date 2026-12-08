@@ -1730,11 +1730,12 @@ describe("History sanitizer & cross-model context handoff", () => {
         { role: "assistant", content: [{ type: "text", text: "second foreign reply" }] },
         { role: "user", content: [{ type: "text", text: "continue in ACP now" }] },
       ] as any,
-      { maxChars: 16_000 },
+      { openCodeSessionID: "ses_original", hasOpenCodeMcp: true },
     )
     const joined = JSON.stringify(blocks)
     expect(blocks[0].type).toBe("text")
     expect((blocks[0] as any).text).toContain(TEXT_ONLY_HANDOFF_HEADER)
+    expect(joined).not.toContain("<system-reminder>")
     expect((blocks[0] as any).text).toContain("[Historical user]")
     expect((blocks[0] as any).text).toContain("[Historical assistant]")
     expect((blocks[0] as any).text).toContain("foreign answer with tool work")
@@ -1755,9 +1756,16 @@ describe("History sanitizer & cross-model context handoff", () => {
         { role: "assistant", content: [{ type: "text", text: bigText }] },
         { role: "user", content: [{ type: "text", text: "continue in ACP now" }] },
       ] as any,
-      { maxChars: 16_000 },
+      { openCodeSessionID: "ses_original", hasOpenCodeMcp: true },
     )
-    expect(((capped[0] as any).text as string).length).toBeLessThanOrEqual(16_000)
+    const reminder = capped[0].type === "text" ? capped[0].text : ""
+    expect(reminder).toStartWith("<system-reminder>\n")
+    expect(reminder).toEndWith("\n</system-reminder>")
+    expect(reminder).toContain('`mcp_oc_skill`) with `{"id":"opencode"}`')
+    expect(reminder).toContain("search('opencode.session.read')")
+    expect(reminder).toContain("tools.opencode.session.read({sessionID: 'ses_original', limit: 7})")
+    expect(reminder).toContain('`direction: "before"`')
+    expect(capped[1].type === "text" ? capped[1].text.length : Infinity).toBeLessThanOrEqual(16_000)
     expect((capped[capped.length - 1] as any).text).toBe("continue in ACP now")
   })
 
@@ -1851,7 +1859,7 @@ describe("History sanitizer & cross-model context handoff", () => {
       { role: "user", content: [{ type: "text", text: "Follow-up in ACP" }] },
     ] as any
 
-    async function runWithFresh(freshSession: boolean) {
+    async function runWithFresh(freshSession: boolean, prompt = acpPrompt) {
       const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir")
       let capturedPrompt: any[] | undefined
       ;(bridge as any).ensureAcpSession = async (s: any) => {
@@ -1867,7 +1875,7 @@ describe("History sanitizer & cross-model context handoff", () => {
       }
       const lm = bridge.createLanguageModel("gemini-4-neon")
       const res = await lm.doStream({
-        prompt: acpPrompt,
+        prompt,
         headers: { "x-opencode-session-id": "fresh-sess" },
       } as any)
       const parts = await readAllParts(res.stream)
@@ -1883,6 +1891,15 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect(handoffHead).toContain(TEXT_ONLY_HANDOFF_HEADER)
     expect(handoffHead).toContain("ACP answer one")
     expect((handoffPrompt![handoffPrompt!.length - 1] as any).text).toBe("Follow-up in ACP")
+
+    const truncated = await runWithFresh(true, [
+      { role: "user", content: [{ type: "text", text: "x".repeat(20_000) }] },
+      ...acpPrompt.slice(1),
+    ])
+    expect(truncated?.[0].text).toStartWith("<system-reminder>\n")
+    expect(truncated?.[0].text).toContain("opencode session export fresh-sess")
+    expect(truncated?.[1].text).toContain("ACP answer one")
+    expect(truncated?.[2].text).toBe("Follow-up in ACP")
 
     // Brand-new conversation (single user turn, nothing prior): raw thin prompt.
     const thinOnly = await (async () => {
@@ -3246,17 +3263,22 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     expect(chead).toContain("\n... [truncated]")
     expect(chead.length).toBeLessThanOrEqual(300)
     expect((capped[capped.length - 1] as any).text).toBe("go")
-    // Degenerate budget: no handoff block, just the live prompt.
+    // The reminder remains available even when no history fits.
     const tiny = buildTextOnlyHandoffPromptBlocks(
       [
         { role: "user", content: [{ type: "text", text: "q?" }] },
         { role: "assistant", content: [{ type: "text", text: huge }] },
         { role: "user", content: [{ type: "text", text: "go" }] },
       ] as any,
-      { maxChars: 10 },
+      { maxChars: 10, openCodeSessionID: "ses_original" },
     )
-    expect(tiny).toHaveLength(1)
-    expect((tiny[0] as any).text).toBe("go")
+    expect(tiny).toHaveLength(2)
+    const reminder = tiny[0].type === "text" ? tiny[0].text : ""
+    expect(reminder).toStartWith("<system-reminder>\n")
+    expect(reminder).toContain("opencode api get /api/experimental/skill/opencode/file/SKILL.md")
+    expect(reminder).toContain("opencode session export ses_original")
+    expect(reminder).not.toContain("mcp_oc_execute")
+    expect(tiny[1]).toEqual({ type: "text", text: "go" })
   })
 })
 
