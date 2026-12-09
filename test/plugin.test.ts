@@ -1730,7 +1730,7 @@ describe("History sanitizer & cross-model context handoff", () => {
         { role: "assistant", content: [{ type: "text", text: "second foreign reply" }] },
         { role: "user", content: [{ type: "text", text: "continue in ACP now" }] },
       ] as any,
-      { openCodeSessionID: "ses_original", hasOpenCodeMcp: true },
+      { openCodeSessionID: "ses_original" },
     )
     const joined = JSON.stringify(blocks)
     expect(blocks[0].type).toBe("text")
@@ -1756,15 +1756,15 @@ describe("History sanitizer & cross-model context handoff", () => {
         { role: "assistant", content: [{ type: "text", text: bigText }] },
         { role: "user", content: [{ type: "text", text: "continue in ACP now" }] },
       ] as any,
-      { openCodeSessionID: "ses_original", hasOpenCodeMcp: true },
+      { openCodeSessionID: "ses_original" },
     )
     const reminder = capped[0].type === "text" ? capped[0].text : ""
     expect(reminder).toStartWith("<system-reminder>\n")
     expect(reminder).toEndWith("\n</system-reminder>")
-    expect(reminder).toContain('`mcp_oc_skill`) with `{"id":"opencode"}`')
-    expect(reminder).toContain("search('opencode.session.read')")
-    expect(reminder).toContain("tools.opencode.session.read({sessionID: 'ses_original', limit: 7})")
-    expect(reminder).toContain('`direction: "before"`')
+    expect(reminder).toContain("opencode session export ses_original")
+    expect(reminder).toContain('for `type: "user"`, use `text`')
+    expect(reminder).toContain('for `type: "assistant"`, join the `text` fields of `content` entries with `type: "text"`')
+    expect(reminder).not.toContain("opencode.session.read")
     expect(capped[1].type === "text" ? capped[1].text.length : Infinity).toBeLessThanOrEqual(16_000)
     expect((capped[capped.length - 1] as any).text).toBe("continue in ACP now")
   })
@@ -3275,7 +3275,6 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     expect(tiny).toHaveLength(2)
     const reminder = tiny[0].type === "text" ? tiny[0].text : ""
     expect(reminder).toStartWith("<system-reminder>\n")
-    expect(reminder).toContain("opencode api get /api/experimental/skill/opencode/file/SKILL.md")
     expect(reminder).toContain("opencode session export ses_original")
     expect(reminder).not.toContain("mcp_oc_execute")
     expect(tiny[1]).toEqual({ type: "text", text: "go" })

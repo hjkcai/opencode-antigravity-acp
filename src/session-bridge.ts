@@ -3303,7 +3303,6 @@ export class SessionBridgeManager {
             ? buildTextOnlyHandoffPromptBlocks(options.prompt, {
               currentUsers: inputs.length > 0 ? inputs.map(({ message }) => message) : undefined,
               openCodeSessionID: hdrs["x-opencode-session-id"],
-              hasOpenCodeMcp: s.codeModeEnabled && s.contextSnapshot?.mcpSafeToOriginal.has("skill") && s.contextSnapshot.mcpSafeToOriginal.has("execute"),
             })
             : inputs.length > 0 ? inputs.flatMap(({ message }) => buildThinAcpPromptBlocks([message])) : buildThinAcpPromptBlocks(options.prompt)
 

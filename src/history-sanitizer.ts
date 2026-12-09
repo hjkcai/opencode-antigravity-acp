@@ -591,7 +591,7 @@ function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
  */
 export function buildTextOnlyHandoffPromptBlocks(
   prompt: LanguageModelV3Prompt,
-  options?: { readonly maxChars?: number; readonly currentUsers?: readonly UserMessage[]; readonly openCodeSessionID?: string; readonly hasOpenCodeMcp?: boolean },
+  options?: { readonly maxChars?: number; readonly currentUsers?: readonly UserMessage[]; readonly openCodeSessionID?: string },
 ): AcpContentBlock[] {
   const maxChars = options?.maxChars ?? 16_000
   const nonSystem = prompt.filter((m) => m.role !== "system")
@@ -642,7 +642,7 @@ export function buildTextOnlyHandoffPromptBlocks(
   const blocks: AcpContentBlock[] = []
   const sessionID = options?.openCodeSessionID
   if (truncated && sessionID && /^[a-zA-Z0-9_-]+$/.test(sessionID)) {
-    blocks.push({ type: "text", text: buildHistoryRecoveryReminder(sessionID, options.hasOpenCodeMcp === true) })
+    blocks.push({ type: "text", text: buildHistoryRecoveryReminder(sessionID) })
   }
   if (lines.length > 0) {
     blocks.push({
@@ -659,22 +659,11 @@ export function buildTextOnlyHandoffPromptBlocks(
   return blocks
 }
 
-function buildHistoryRecoveryReminder(sessionID: string, hasOpenCodeMcp: boolean): string {
-  const cli = [
-    "Use the shell on the OpenCode server that owns this session, or target that server with `--server` and its configured authentication.",
-    `Load the OpenCode skill with \`opencode api get /api/experimental/skill/opencode/file/SKILL.md\`, then read the relevant entries in \`messages\` from \`opencode session export ${sessionID}\`.`,
-  ]
-  const mcp = [
-    'Load the OpenCode skill via the `oc` MCP `skill` tool (`mcp_oc_skill`) with `{"id":"opencode"}`. This skill is hosted by OpenCode.',
-    'Use the `oc` MCP `execute` tool (`mcp_oc_execute`) with `{"code":"return await search(\'opencode.session.read\')"}` to discover the history reader.',
-    `Then call \`execute\` with \`{"code":"return await tools.opencode.session.read({sessionID: '${sessionID}', limit: 7})"}\`.`,
-    'To page back, call it again with the same `sessionID`, `messageID` set to the returned `older` cursor, and `direction: "before"`. Read only the pages relevant to the current task.',
-  ]
+function buildHistoryRecoveryReminder(sessionID: string): string {
   return [
     "<system-reminder>",
-    `The history sent in this handoff was truncated. The original messages are in OpenCode session ${sessionID}. Retrieve omitted messages only when they are needed and the current task permits tool use.`,
-    ...(hasOpenCodeMcp ? [...mcp, "If the MCP tools or `opencode.session.read` are unavailable:"] : []),
-    ...cli,
+    `This handoff was truncated. If you need omitted messages, run \`opencode session export ${sessionID}\` against the OpenCode server that owns the session.`,
+    'Read `messages` in the JSON: for `type: "user"`, use `text`; for `type: "assistant"`, join the `text` fields of `content` entries with `type: "text"`.',
     "</system-reminder>",
   ].join("\n")
 }
