@@ -2,7 +2,10 @@ import { Plugin } from "@opencode/plugin/effect"
 import { Effect, Stream } from "effect"
 import type { AcpDiscoveredModel } from "./acp-client.js"
 import {
+  ACP_COMPACTION_ID_OPTION,
   ACP_PROVIDER_ID,
+  readAcpCompactionID,
+  restoreAcpHistoryMarkers,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
 } from "./history-sanitizer.js"
@@ -117,7 +120,7 @@ export default Plugin.define({
       // `mcp_oc_*` round-trips are permitted, cleared (`{}`) in Pure ACP
       // opt-out (schemas are never injected either way).
       yield* ctx.session.hook("context", (input) =>
-        Effect.sync(() => {
+        Effect.gen(function* () {
           if (isAcpSubagentSession(input.sessionID)) {
             input.system = []
             input.tools = {}
@@ -144,6 +147,9 @@ export default Plugin.define({
           })
           if (input.model.providerID === ACP_PROVIDER_ID) {
             sanitizeForAcpModel(input.messages as any[])
+            yield* restoreAcpHistoryMarkers(input, ctx.session.context)
+            const compactionID = yield* readAcpCompactionID(input, ctx.session.context)
+            if (compactionID) input.options[ACP_COMPACTION_ID_OPTION] = compactionID
             // The AI SDK adapter drops OpenCode message IDs. The bridge
             // reads these tags and strips them before sending anything to agy.
             const tag = createAcpUserIdTag(input.options)

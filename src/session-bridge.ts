@@ -20,6 +20,7 @@ import {
   type AcpSessionUpdate,
 } from "./acp-client.js"
 import {
+  ACP_COMPACTION_ID_OPTION,
   ACP_NATIVE_TOOL_ID_PREFIX,
   ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
@@ -42,6 +43,7 @@ import {
 
 /** OpenCode's built-in tool that asks the user questions. */
 const OPENCODE_QUESTION_TOOL = "question"
+const NEW_SESSION_TOOL = "New Session"
 const ACP_TOOL_METADATA = { [ACP_PROVIDER_ID]: { acp: true } }
 const NATIVE_TOOL_FINAL_STATUS = new Set(["completed", "failed", "error", "cancelled"])
 const STEERING_INTERACTION_ERROR = /the running prompt is waiting for a permission or question answer/i
@@ -171,6 +173,7 @@ interface ActiveTurn {
   steerBoundary?: SteerBoundary
   parkedForSteer?: boolean
   interrupted?: boolean
+  readonly compactionID?: string
   readonly seenInputs?: Set<string>
 }
 
@@ -204,6 +207,10 @@ interface BridgeSession {
    * Consumed by the next real turn, which restores context via text handoff.
    */
   pendingFreshHandoff?: boolean
+  pendingNewSessionID?: string
+  compaction?: CompactionHandoff
+  replaceStoredSession?: boolean
+  startingCompactionRequest?: boolean
   /**
    * Settles when the latest `proc.prompt()` so a follow-up turn can wait for a
    * cancelled prompt to settle server-side before sending a new prompt on
@@ -231,6 +238,8 @@ interface WarmSpare {
 }
 
 const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
+type CompactionHandoff = { readonly id: string; readonly seeded: boolean }
+type StoredAcpSession = { readonly acpSessionId: string; readonly compaction?: CompactionHandoff }
 const COOLDOWN_STORAGE_KEY = "antigravity-acp:cooldown"
 const MODEL_CATALOG_STORAGE_KEY = "antigravity-acp:model-catalog:v1"
 const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000
@@ -471,7 +480,7 @@ function buildDescriptors(
 
 /**
  * Signature of the MCP tool set that `agy acp` actually sees for a session
- * (`tools/list` is fetched once at session/new and cached per acpSessionId).
+ * (`tools/list` is fetched when a worker loads a session and then cached).
  * Pure ACP is a constant; Code Mode fingerprints the live snapshot so a
  * warmed empty-list session or a mid-session tool change is detectable.
  */
@@ -830,7 +839,7 @@ export class SessionBridgeManager {
    * Note: a warm may create the ACP session before `contextSnapshot` exists,
    * so `agy acp` caches an empty `tools/list`. The first real turn detects
    * the signature mismatch in `ensureAcpSession` and refreshes the session
-   * on the same proc (no extra spawn) with the correct tools.
+   * by resuming the same conversation with the correct tools.
    */
   async warmSession(sessionID?: string): Promise<SessionPublicState> {
     if (sessionID && isAcpSubagentSession(sessionID)) return this.getState(sessionID)
@@ -1136,6 +1145,9 @@ export class SessionBridgeManager {
           this.activeProcs.delete(proc)
         }
         s.acpSessionId = undefined
+        s.pendingNewSessionID = undefined
+        s.compaction = undefined
+        s.replaceStoredSession = undefined
         s.acpToolsSignature = undefined
         s.lastModelId = undefined
         s.lastModeApplied = undefined
@@ -1179,7 +1191,7 @@ export class SessionBridgeManager {
    * Full `resetSession` (proc dispose) remains for user resets, mode flips,
    * and error recovery.
    */
-  async softResetForHandoff(sessionID: string): Promise<SessionPublicState> {
+  async softResetForHandoff(sessionID: string, compactionID?: string): Promise<SessionPublicState> {
     const s = this.sessions.get(sessionID)
     if (s) {
       let releaseReset!: () => void
@@ -1238,6 +1250,10 @@ export class SessionBridgeManager {
           } catch {}
         }
         s.acpSessionId = undefined
+        s.pendingNewSessionID = undefined
+        s.compaction = compactionID ? { id: compactionID, seeded: false } : undefined
+        // A failed storage deletion must not send the compacted context to the old conversation.
+        s.replaceStoredSession = compactionID !== undefined
         s.acpToolsSignature = undefined
         s.lastModelId = undefined
         s.lastModeApplied = undefined
@@ -1532,27 +1548,39 @@ export class SessionBridgeManager {
     } catch {}
   }
 
-  private async runStorageGet(sessionID: string): Promise<string | undefined> {
+  private async runStorageGet(sessionID: string): Promise<StoredAcpSession | undefined> {
     try {
       const val = await Effect.runPromise(this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${sessionID}`))
-      return typeof val === "string" && val.length > 0 ? val : undefined
+      if (typeof val === "string" && val.length > 0) return { acpSessionId: val }
+      if (!val || typeof val !== "object" || !("acpSessionId" in val) || typeof val.acpSessionId !== "string" || !val.acpSessionId) return
+      const compaction = "compaction" in val ? val.compaction : undefined
+      if (compaction && typeof compaction === "object" && "id" in compaction && typeof compaction.id === "string" && "seeded" in compaction && typeof compaction.seeded === "boolean") {
+        return { acpSessionId: val.acpSessionId, compaction: { id: compaction.id, seeded: compaction.seeded } }
+      }
+      return { acpSessionId: val.acpSessionId }
     } catch {
       return undefined
     }
   }
 
-  private async runStorageSet(sessionID: string, acpSessionId: string): Promise<void> {
-    try {
-      await Effect.runPromise(
-        this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, acpSessionId),
-      )
-    } catch {}
+  private runStorageSet(sessionID: string, acpSessionId: string, compaction?: CompactionHandoff): Promise<void> {
+    const value = compaction ? { acpSessionId, compaction } : acpSessionId
+    return Effect.runPromise(this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, value))
   }
 
   private async runStorageRemove(sessionID: string): Promise<void> {
     try {
       await Effect.runPromise(this.ctx.storage.remove(`${STORAGE_KEY_PREFIX}${sessionID}`))
     } catch {}
+  }
+
+  private async prepareCompactionHandoff(s: BridgeSession, id: string): Promise<boolean> {
+    if (s.startLock) await s.startLock.catch(() => {})
+    const stored = !s.acpSessionId && !s.replaceStoredSession ? await this.runStorageGet(s.sessionID) : undefined
+    const compaction = s.acpSessionId || s.replaceStoredSession ? s.compaction : stored?.compaction
+    if (compaction?.id === id) return !compaction.seeded
+    await this.softResetForHandoff(s.sessionID, id)
+    return true
   }
 
   private async ensureAcpSession(
@@ -1585,63 +1613,16 @@ export class SessionBridgeManager {
         continue
       }
       if (s.proc && !s.proc.isClosed && s.acpSessionId) {
-        // `agy acp` caches `tools/list` per acpSessionId: if the live snapshot
-        // now serves a different tool set than the session was created with
-        // (warmed empty list, or mid-session tool/agent change), refresh the
-        // ACP session on the SAME proc (no extra spawn) with the correct tools.
-        // freshSession=true arms the plain-text handoff so history is preserved.
+        // AGY caches tools/list. Reconnect with the existing conversation ID
+        // so the new worker loads the updated tools and the original history.
         if (s.acpToolsSignature !== undefined && s.acpToolsSignature !== acpToolsSignatureFor(s)) {
-          const proc = s.proc
-          const staleId = s.acpSessionId
-          try {
-            if (s.codeModeEnabled) {
-              await this.mcpRelay.start()
-            }
-          } catch {}
-          let relayUrl = ""
-          try {
-            relayUrl = s.codeModeEnabled ? this.mcpRelay.urlForSession(s.sessionID) : ""
-          } catch {}
-          const mcpServers = s.codeModeEnabled
-            ? [
-                {
-                  type: "http" as const,
-                  name: "oc",
-                  url: relayUrl,
-                  headers: this.mcpRelay.authHeaders(),
-                },
-              ]
-            : []
-          try {
-            if (!proc.isClosed && staleId) {
-              await proc.closeSession(staleId).catch(() => {})
-            }
-            const res = await proc.newSession({ cwd: s.cwd, mcpServers })
-            if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
-            s.acpSessionId = String(res.sessionId)
-            s.backgroundTasks = undefined
-            s.acpToolsSignature = acpToolsSignatureFor(s)
-            s.lastModelId = undefined
-            s.lastModeApplied = undefined
-            s.lastError = null
-            if (s.mode !== "default") {
-              await proc.setMode(s.acpSessionId, s.mode).catch(() => {})
-              s.lastModeApplied = s.mode
-            }
-            await this.runStorageSet(s.sessionID, s.acpSessionId)
-            this.notifyChanged(s.sessionID)
-            return { proc, acpSessionId: s.acpSessionId, freshSession: true }
-          } catch {
-            // Refresh failed: drop the stale id so the full start path below
-            // spawns cleanly instead of reusing a broken session.
-            s.acpSessionId = undefined
-            s.acpToolsSignature = undefined
-            s.lastModelId = undefined
-            s.lastModeApplied = undefined
+          const hasBackgroundTasks = s.backgroundTasks && Array.from(s.backgroundTasks.values()).includes(true)
+          if (!hasBackgroundTasks && !this.subagents.hasActiveChildren(s.sessionID)) {
+            await this.disposeSessionProcess(s)
+            continue
           }
-        } else {
-          return { proc: s.proc, acpSessionId: s.acpSessionId, freshSession: false }
         }
+        return { proc: s.proc, acpSessionId: s.acpSessionId, freshSession: false }
       }
       break
     }
@@ -1752,9 +1733,11 @@ export class SessionBridgeManager {
             ]
           : []
 
-        const storedId = s.auxiliary ? undefined : s.acpSessionId ?? (await this.runStorageGet(s.sessionID))
+        const stored = !s.auxiliary && !s.acpSessionId && !s.replaceStoredSession ? await this.runStorageGet(s.sessionID) : undefined
+        const storedId = s.acpSessionId ?? stored?.acpSessionId
         if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
         if (this.disposed) throw new PluginDisposedError()
+        let toolsSignature = acpToolsSignatureFor(s)
         let res: any
         if (storedId) {
           try {
@@ -1772,6 +1755,7 @@ export class SessionBridgeManager {
         if (this.disposed) throw new PluginDisposedError()
         if (!res?.sessionId) {
           freshSession = true
+          toolsSignature = acpToolsSignatureFor(s)
           res = await proc.newSession({
             cwd: s.cwd,
             mcpServers,
@@ -1795,8 +1779,12 @@ export class SessionBridgeManager {
         s.proc = proc
         s.procStartedAt = startedAt
         s.acpSessionId = String(res.sessionId)
+        if (freshSession && !s.auxiliary) s.pendingNewSessionID = s.acpSessionId
+        const compaction = s.compaction ?? stored?.compaction
+        s.compaction = compaction && freshSession ? { id: compaction.id, seeded: false } : compaction
+        s.replaceStoredSession = undefined
         s.backgroundTasks = undefined
-        s.acpToolsSignature = acpToolsSignatureFor(s)
+        s.acpToolsSignature = toolsSignature
         s.lastError = null
         // A warm-driven fresh *replacement* (a stored id existed but resume
         // failed) owns no server-side history: arm the text-handoff restore
@@ -1809,7 +1797,7 @@ export class SessionBridgeManager {
         if (freshSession && opts?.markFreshHandoff && storedId) {
           s.pendingFreshHandoff = true
         } else if (!s.auxiliary) {
-          await this.runStorageSet(s.sessionID, s.acpSessionId)
+          await this.runStorageSet(s.sessionID, s.acpSessionId, s.compaction).catch(() => {})
         }
 
         if (res?.models?.availableModels?.length || res?.configOptions?.length) {
@@ -1831,6 +1819,7 @@ export class SessionBridgeManager {
           s.lastModeApplied = s.mode
         }
         if (this.disposed) throw new PluginDisposedError()
+        throwIfStale()
       } catch (err) {
         disposedByBridge = true
         this.activeProcs.delete(proc)
@@ -1850,6 +1839,7 @@ export class SessionBridgeManager {
     })
     try {
       await s.startLock
+      throwIfStale()
     } catch (err) {
       // Our own start was superseded mid-flight (mode flip / reset): the stale
       // proc was already disposed without being installed. Foreground turns
@@ -2779,7 +2769,9 @@ export class SessionBridgeManager {
       await proc.setConfigOption(acpSessionId, "model", target.baseModelId).catch(() => {})
       if (target.thoughtLevel) await proc.setConfigOption(acpSessionId, "thought_level", target.thoughtLevel).catch(() => {})
     }
-    s.lastModelId = target.acpModelId
+    if (s.proc === proc && s.acpSessionId === acpSessionId && !s.resetLock) {
+      s.lastModelId = target.acpModelId
+    }
   }
 
   private startTurnPrompt(s: BridgeSession, turn: ActiveTurn, proc: AcpProcess, acpSessionId: string, blocks: readonly AcpContentBlock[], steer?: { inputs: readonly AcpUserInput[]; afterQuestion: boolean }): void {
@@ -2818,6 +2810,11 @@ export class SessionBridgeManager {
     void request.then(async (result) => {
       if (priorUsage) await priorUsage
       if (!ownsTurn()) return
+      if (turn.compactionID && result.stopReason !== "cancelled" && s.compaction?.id === turn.compactionID && !s.compaction.seeded) {
+        s.compaction = { id: turn.compactionID, seeded: true }
+        await this.runStorageSet(s.sessionID, acpSessionId, s.compaction).catch(() => {})
+        if (!ownsTurn()) return
+      }
       turn.promptSettled = true
       turn.promptResult = result
       s.lastError = null
@@ -2933,6 +2930,9 @@ export class SessionBridgeManager {
       return this.createBoundStream(s, turn, options.abortSignal, () => {
         void proc.prompt(acpSessionId, prompt).then((result) => {
           if (s.activeTurn !== turn) return
+          if (options.headers?.["x-opencode-request-kind"] === "compaction" && result.stopReason === "cancelled") {
+            throw new Error("Antigravity compaction was cancelled.")
+          }
           turn.promptResult = result
           this.finalizeTurnStop(s, turn)
         }).catch((error) => {
@@ -3012,7 +3012,7 @@ export class SessionBridgeManager {
           }
         }
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
-        const { prompt, users, boundary } = readAcpUserInputs(options, ACP_PROVIDER_ID)
+        const { prompt, users: promptUsers, boundary } = readAcpUserInputs(options, ACP_PROVIDER_ID)
         const subagentNotice = options.providerOptions?.[ACP_PROVIDER_ID]?.[ACP_SUBAGENT_NOTICE_OPTION] === true
         options = { ...options, prompt }
         if (requestKind !== "primary") {
@@ -3021,6 +3021,11 @@ export class SessionBridgeManager {
           if (cooldown) throw new Error(`Antigravity ACP cooldown active: ${cooldown.reason}`)
           return { stream: await bridge.streamAuxiliaryRequest(sessionID, modelID, variant, options) }
         }
+        const compactionID = options.providerOptions?.[ACP_PROVIDER_ID]?.[ACP_COMPACTION_ID_OPTION]
+        const checkpoint = promptUsers.find(({ id }) => id === compactionID)
+        const checkpointIndex = checkpoint ? prompt.indexOf(checkpoint.message) : -1
+        const users = checkpoint ? promptUsers.slice(promptUsers.indexOf(checkpoint) + 1) : promptUsers
+        if (checkpoint) options = { ...options, prompt: prompt.slice(checkpointIndex + 1) }
         const s = bridge.getOrCreateSession(sessionID)
         s.hostModelID = modelID
         await bridge.waitForInboxDeliveries(sessionID, users)
@@ -3033,7 +3038,7 @@ export class SessionBridgeManager {
         const current = users.at(-1)
         const inputs = steers.length ? users.filter((input) => input === current || steers.includes(input)) : []
 
-        if (existingTurn && !existingTurn.interrupted) {
+        if (existingTurn && !existingTurn.interrupted && (!checkpoint || existingTurn.compactionID === checkpoint.id)) {
           const matchedResults = extractToolResultsFromPrompt(
             options.prompt,
             existingTurn.dispatchedCallIds,
@@ -3145,6 +3150,10 @@ export class SessionBridgeManager {
         // Foreground reservation: protects `s.proc` from idle-LRU eviction
         // while ensureAcpSession / setModel await. Released once s.activeTurn
         // is installed (which then protects the session) or on early exit.
+        if (s.startingCompactionRequest || (checkpoint && s.foregroundCount)) {
+          return { stream: bridge.createImmediateTextStream("Another Antigravity request is starting in this session.", "acp_compaction_starting") }
+        }
+        if (checkpoint) s.startingCompactionRequest = true
         s.foregroundCount = (s.foregroundCount ?? 0) + 1
         try {
           // A quota-cancelled prompt resolves asynchronously server-side; don't
@@ -3225,9 +3234,10 @@ export class SessionBridgeManager {
         // prompt; switching back after normal-model turns starts a fresh agy
         // session on the SAME live proc (no respawn/re-auth) and sends a
         // plain-text-only handoff (no tool/reasoning replay).
+        const needsCompaction = checkpoint ? await bridge.prepareCompactionHandoff(s, checkpoint.id) : false
         const needsHandoff = hasUnseenNonAcpAssistantHistory(options.prompt)
-        if (needsHandoff) {
-          await bridge.softResetForHandoff(sessionID)
+        if (needsHandoff && !needsCompaction) {
+          await bridge.softResetForHandoff(sessionID, checkpoint?.id)
         }
 
         let ensured: { proc: AcpProcess; acpSessionId: string; freshSession: boolean }
@@ -3260,11 +3270,10 @@ export class SessionBridgeManager {
         // A resetSession landing during setModel disposes `proc` and clears the
         // session: revalidate BEFORE installing s.activeTurn or calling
         // proc.prompt. If the session moved on, retry setup with the current
-        // session rather than prompting a disposed process. Empty session
-        // slots (test-injected ensure stubs that return without installing)
-        // are not stale — only a generation bump or a *different* installed
-        // proc/id indicates a reset raced us.
+        // session rather than prompting a disposed process.
         const isStaleInstall = (): boolean =>
+          proc.isClosed ||
+          s.resetLock !== undefined ||
           s.startGeneration !== ensuredGeneration ||
           (s.proc !== undefined && s.proc !== proc) ||
           (s.acpSessionId !== undefined && s.acpSessionId !== acpSessionId)
@@ -3296,15 +3305,24 @@ export class SessionBridgeManager {
         if (hadPendingFresh && !freshSession) {
           // Warm-installed fresh session deferred its storage write: persist
           // now that the first real turn consumed the handoff flag.
-          await bridge.runStorageSet(sessionID, acpSessionId)
+          await bridge.runStorageSet(sessionID, acpSessionId, s.compaction).catch(() => {})
+          if (isStaleInstall()) throw new StaleAcpStartError()
         }
         const promptBlocks =
-          needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
+          needsHandoff || ((needsCompaction || hadFreshStart) && nonSystemTurnCount > 1)
             ? buildTextOnlyHandoffPromptBlocks(options.prompt, {
               currentUsers: inputs.length > 0 ? inputs.map(({ message }) => message) : undefined,
               openCodeSessionID: hdrs["x-opencode-session-id"],
             })
             : inputs.length > 0 ? inputs.flatMap(({ message }) => buildThinAcpPromptBlocks([message])) : buildThinAcpPromptBlocks(options.prompt)
+        const seedCheckpoint = checkpoint && (needsCompaction || needsHandoff || hadFreshStart) ? checkpoint : undefined
+        if (seedCheckpoint) {
+          s.compaction = { id: seedCheckpoint.id, seeded: false }
+          // Keep the replacement ID resumable even if the plugin reloads before AGY finishes the first prompt.
+          await bridge.runStorageSet(sessionID, acpSessionId, s.compaction)
+          if (isStaleInstall()) throw new StaleAcpStartError()
+          promptBlocks.unshift(...buildThinAcpPromptBlocks([seedCheckpoint.message]))
+        }
 
         const turn: ActiveTurn = {
           bufferedParts: [],
@@ -3315,6 +3333,7 @@ export class SessionBridgeManager {
           pendingMcpCalls: new Map(),
           dispatchedCallIds: new Set(),
           promptSettled: false,
+          compactionID: checkpoint?.id,
           seenInputs: new Set(),
         }
         s.lastContextUsed = undefined
@@ -3322,6 +3341,20 @@ export class SessionBridgeManager {
         bridge.notifyChanged(sessionID)
 
         const stream = bridge.createBoundStream(s, turn, options.abortSignal, () => {
+          if (s.pendingNewSessionID === acpSessionId) {
+            const id = `session_new_${acpSessionId}`
+            bridge.callNativeTool(turn, id, NEW_SESSION_TOOL, { id: acpSessionId })
+            bridge.emitPart(turn, {
+              type: "tool-result",
+              toolCallId: ACP_NATIVE_TOOL_ID_PREFIX + id,
+              toolName: NEW_SESSION_TOOL,
+              result: { type: "content", value: [{ type: "text", text: acpSessionId }] },
+              isError: false,
+              dynamic: true,
+              providerMetadata: ACP_TOOL_METADATA,
+            })
+            s.pendingNewSessionID = undefined
+          }
           bridge.markInputsSent(s, turn, users)
           bridge.startTurnPrompt(s, turn, proc, acpSessionId, promptBlocks)
           bridge.parkForSteering(s)
@@ -3329,6 +3362,7 @@ export class SessionBridgeManager {
 
         return { stream }
         } finally {
+          if (checkpoint) s.startingCompactionRequest = undefined
           s.foregroundCount = Math.max(0, (s.foregroundCount ?? 1) - 1)
         }
       },

@@ -2,10 +2,18 @@ import type {
   LanguageModelV3Prompt,
   LanguageModelV3ToolResultOutput,
 } from "@ai-sdk/provider"
+import type { Plugin } from "@opencode/plugin/effect"
+import { Effect } from "effect"
 import type { AcpContentBlock } from "./acp-client.js"
 
 export const ACP_PROVIDER_ID = "antigravity-acp"
 export const ACP_NATIVE_TOOL_ID_PREFIX = "acp_native_"
+export const ACP_COMPACTION_ID_OPTION = "acpCompactionID"
+
+type SessionHookInput = Parameters<Parameters<Plugin.Context["session"]["hook"]>[1]>[0]
+type HistoryRequest = Pick<Extract<SessionHookInput, { messages: unknown }>, "sessionID" | "messages">
+type HistoryMessage = LanguageModelV3Prompt[number] | HistoryRequest["messages"][number]
+type ReadSessionHistory = Plugin.Context["session"]["context"]
 
 export const UNSAFE_INTERNAL_SIGNATURE = /\bsession_move\b|tools\.opencode\./i
 
@@ -179,6 +187,46 @@ export function sanitizeForAcpModel(messages: any[]): void {
   }
 }
 
+export const restoreAcpHistoryMarkers = Effect.fn(function* (input: HistoryRequest, readHistory: ReadSessionHistory) {
+  const latestReply = input.messages.findLast((message) => message.role === "assistant" && message.content.length > 0 && !isLocalStatusMessage(message))
+  if (!latestReply || hasAcpMarker(latestReply)) return
+
+  // OpenCode drops model-scoped metadata on a model switch. Match stored replies
+  // by ID, including status notices that may appear anywhere in a text handoff.
+  const history = yield* readHistory({ sessionID: input.sessionID }).pipe(Effect.catch(() => Effect.succeed([])))
+  const historyByID = new Map(history.map((entry) => [String(entry.id), entry]))
+  for (let index = 0; index < input.messages.length; index++) {
+    const message = input.messages[index]
+    if (message.role !== "assistant" || !message.id || message.content.length === 0 || hasAcpMarker(message)) continue
+    const stored = historyByID.get(message.id)
+    if (stored?.type !== "assistant" || stored.model.providerID !== ACP_PROVIDER_ID) continue
+
+    const localStatus = stored.native?.localStatus === true || stored.content.some((part) => part.native?.localStatus === true)
+    const providerMetadata = { [ACP_PROVIDER_ID]: localStatus ? { localStatus: true } : { acp: true } }
+    const first = message.content[0]
+    if (first.type === "text" || first.type === "reasoning" || first.type === "tool-call" || first.type === "tool-result") {
+      const marked = { ...first, providerMetadata: { ...first.providerMetadata, ...providerMetadata } }
+      input.messages[index] = { ...message, content: [marked, ...message.content.slice(1)] }
+    } else {
+      input.messages[index] = { ...message, content: [...message.content, { type: "text", text: "", providerMetadata }] }
+    }
+  }
+})
+
+export const readAcpCompactionID = Effect.fn(function* (input: HistoryRequest, readHistory: ReadSessionHistory) {
+  // OpenCode projects completed textual checkpoints as user messages. Confirm
+  // the ID against stored history so user-authored text cannot request a reset.
+  const checkpointIDs = new Set(input.messages.flatMap((message) => {
+    if (!message.id || message.role !== "user") return []
+    const part = message.content[0]
+    return part?.type === "text" && part.text.startsWith("<conversation-checkpoint>\n") ? [message.id] : []
+  }))
+  if (checkpointIDs.size === 0) return
+  const history = yield* readHistory({ sessionID: input.sessionID }).pipe(Effect.catch(() => Effect.succeed([])))
+  const stored = history.findLast((message) => message.type === "compaction" && message.status === "completed" && checkpointIDs.has(message.id))
+  if (stored?.type === "compaction" && stored.status === "completed" && stored.summary.trim()) return stored.id
+})
+
 function mergeAdjacentTextParts(parts: any[]): any[] {
   const out: any[] = []
   for (const part of parts) {
@@ -257,7 +305,7 @@ function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): {
   }
 }
 
-function hasAcpMarker(msg: LanguageModelV3Prompt[number]): boolean {
+function hasAcpMarker(msg: HistoryMessage): boolean {
   if (msg.role !== "assistant") return false
   const msgOpts = (msg as any).providerOptions
   if (msgOpts && ACP_PROVIDER_ID in msgOpts) return true
@@ -512,7 +560,7 @@ export function hasNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): boolea
  * `{ [ACP_PROVIDER_ID]: { localStatus: true } }` marker. They are neither ACP
  * turns nor foreign model turns and must be skipped when scanning history.
  */
-export function isLocalStatusMessage(msg: LanguageModelV3Prompt[number]): boolean {
+export function isLocalStatusMessage(msg: HistoryMessage): boolean {
   const check = (holder: any): boolean => {
     if (!holder || typeof holder !== "object") return false
     const meta = holder.providerMetadata?.[ACP_PROVIDER_ID] ?? holder.providerOptions?.[ACP_PROVIDER_ID]
