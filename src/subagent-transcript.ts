@@ -151,11 +151,8 @@ export async function readBackgroundCommands(brain: string, sessionID: string, s
       if (message.sender !== taskID || message.recipient !== sessionID || tool.conversationId !== sessionID) continue
       const content = nonempty(message.content)
       if (!content) continue
-      const cancelled = content.startsWith(`Task id "${taskID}" was canceled with result:`)
-      if (!cancelled && !content.startsWith(`Task id "${taskID}" finished with result:`)) continue
-      const exitCode = /(?:^|\n)Command exited with code (-?\d+)\./.exec(content)?.[1]
-      const exit = exitCode === undefined ? undefined : Number(exitCode)
-      ends.push({ taskID, callID: nonempty(object(tool.toolCall).id), state: cancelled ? "cancelled" : exit ? "error" : "completed", exit })
+      const end = taskEnding(taskID, content)
+      if (end) ends.push({ ...end, callID: nonempty(object(tool.toolCall).id) })
     }
     return { commands, ends, stamp: transcript?.stamp ?? stamp }
   } finally {
@@ -178,7 +175,7 @@ export async function readBackgroundTaskUpdates(brain: string, sessionID: string
       if (!taskID?.startsWith(`${sessionID}/task-`) || message.recipient !== sessionID || !content) continue
       const timestamp = typeof message.timestamp === "string" ? Date.parse(message.timestamp) : NaN
       if (timestamp < startedAt) continue
-      if (content.startsWith(`Task id "${taskID}" finished with result:`) || content.startsWith(`Task id "${taskID}" was canceled with result:`)) updates.set(taskID, false)
+      if (taskEnding(taskID, content)) updates.set(taskID, false)
       if (content.startsWith("Background command is still running") && !updates.has(taskID)) updates.set(taskID, true)
     }
     return updates
@@ -479,10 +476,17 @@ async function readFinishedTasks(root: FileHandle, child: string, results: Map<n
     if (typeof index !== "number" || !name || !text || results.has(index)) continue
     const taskID = `${child}/task-${index}`
     if (message.sender !== taskID || message.recipient !== child || tool.conversationId !== child) continue
-    if (!text.startsWith(`Task id "${taskID}" finished with result:`)) continue
-    const exit = /(?:^|\n)Command exited with code (-?\d+)\./.exec(text)?.[1]
-    results.set(index, { name, text, failed: exit !== undefined && exit !== "0" })
+    const end = taskEnding(taskID, text)
+    if (end) results.set(index, { name, text, failed: end.state !== "completed" })
   }
+}
+
+function taskEnding(taskID: string, content: string): AgyTaskEnd | undefined {
+  if (content.startsWith(`Task id "${taskID}" was canceled with result:`)) return { taskID, state: "cancelled" }
+  if (!content.startsWith(`Task id "${taskID}" finished with result:`)) return
+  const code = /(?:^|\n)Command exited with code (-?\d+)\./.exec(content)?.[1]
+  const exit = code === undefined ? undefined : Number(code)
+  return { taskID, state: exit ? "error" : "completed", exit }
 }
 
 function parseTranscript(text: string): Step[] {

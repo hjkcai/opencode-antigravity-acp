@@ -632,12 +632,17 @@ describe("SessionBridgeManager native ACP tool results", () => {
         { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", content: "Original answer" },
         { step_index: 2, type: "SYSTEM_MESSAGE", status: "DONE", content: `[Message] timestamp=${timestamp} sender=${acpParent} priority=MESSAGE_PRIORITY_HIGH content=${delivered}\n</SYSTEM_MESSAGE>` },
         { step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "run_command", args: { CommandLine: '"du -sh /fixture"' } }] },
-        { step_index: 4, type: "GENERIC", status: "ERROR", content: "Fixture command failed" },
+        { step_index: 4, type: "GENERIC", status: "RUNNING", content: "Background command" },
         { step_index: 5, type: "PLANNER_RESPONSE", status: "DONE", content: "Continuation answer" },
         { step_index: 6, type: "SYSTEM_MESSAGE", status: "DONE", content: `[Message] sender=${acpParent} priority=MESSAGE_PRIORITY_HIGH content=A later request` },
         { step_index: 7, type: "PLANNER_RESPONSE", status: "DONE", content: "A later answer" },
       ]
       const log = path.join(childData, "logs", "transcript.jsonl")
+      const taskID = `${acpChild}/task-4`
+      writeRecord(path.join(childData, "messages", `${crypto.randomUUID()}.json`), {
+        sender: taskID, recipient: acpChild, content: `Task id "${taskID}" was canceled with result:\nTool execution was canceled`,
+        sourceMetadata: { tool: { conversationId: acpChild, stepIndex: 4, toolCall: { name: "run_command" } } },
+      })
       fs.mkdirSync(path.dirname(log), { recursive: true })
       fs.writeFileSync(log, steps.map((step) => JSON.stringify(step) + "\n").join(""))
       const parentRequest = new AbortController()
@@ -655,6 +660,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
       const parts = await readAllParts(stream)
       expect(parts.filter((part) => part.type === "text-delta").map((part) => part.delta)).toEqual(["Continuation answer"])
       expect(parts.filter((part) => part.type === "tool-call")).toMatchObject([{ toolName: "shell", providerExecuted: true }])
+      expect(parts.find((part) => part.type === "tool-result")).toMatchObject({ isError: true, result: expect.stringContaining("Tool execution was canceled") })
 
       sessions.dispose()
       ctx.session.context = ({ sessionID }: { sessionID: string }) => Effect.succeed(sessionID === childID ? [
