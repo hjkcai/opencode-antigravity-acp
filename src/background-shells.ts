@@ -22,6 +22,7 @@ interface Watch {
   readonly seen: Set<string>
   readonly ended: Map<string, AgyTaskEnd>
   readonly discovered: Set<string>
+  readonly displayed: Set<string>
   readonly tasks: Map<string, AgyBackgroundCommand>
   readonly leases: Map<string, string>
   stamp?: string
@@ -46,7 +47,7 @@ export class BackgroundShells {
     // AGY 的 created_at 只精确到秒。
     const watch: Watch = {
       sessionID, acpID, since: Math.floor(Date.now() / 1000) * 1000, active, onTask,
-      seen: new Set(), ended: new Map(), discovered: new Set(), tasks: new Map(), leases: new Map(),
+      seen: new Set(), ended: new Map(), discovered: new Set(), displayed: new Set(), tasks: new Map(), leases: new Map(),
     }
     this.watches.set(sessionID, watch)
     this.schedule(watch)
@@ -75,6 +76,10 @@ export class BackgroundShells {
   hasCommand(sessionID: string, command: unknown): boolean {
     const watch = this.watches.get(sessionID)
     return !!watch && [...watch.tasks.values()].some((task) => task.command === command)
+  }
+
+  markDisplayed(sessionID: string, callID: string): void {
+    this.watches.get(sessionID)?.displayed.add(callID)
   }
 
   private schedule(watch: Watch): void {
@@ -112,7 +117,8 @@ export class BackgroundShells {
       const dir = watch.leases.get(end.taskID)
       if (dir) void release(dir)
       watch.leases.delete(end.taskID)
-      void this.notify(watch, task, end).catch(() => {})
+      // ACP 和任务文件可能先后报告同一结果。已写入工具卡片时，避免在回复末尾再投递一次。
+      if (!end.callID || !watch.displayed.delete(end.callID)) void this.notify(watch, task, end).catch(() => {})
     }
   }
 

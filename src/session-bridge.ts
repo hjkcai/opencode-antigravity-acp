@@ -2527,6 +2527,12 @@ export class SessionBridgeManager {
       }
     }
     if (!NATIVE_TOOL_FINAL_STATUS.has(snapshot.status ?? "")) return
+    if (snapshot.name === "run_command" && turn.toolDisplay === "blocks" && !turn.detachedShells?.has(id)) {
+      const output = nativeToolResultText(nativeToolOutput(snapshot, "shell", false))
+      if (!/(?:^|\n)Task:\s*\S+\/task-\d+\s+Status:\s*RUNNING\b/i.test(output)) {
+        this.backgroundShells.markDisplayed(s.sessionID, id)
+      }
+    }
     if (s.acpSessionId && snapshot.status === "completed" && (snapshot.name === "run_command" || snapshot.name === "manage_task")) {
       const output = nativeToolResultText(nativeToolOutput(snapshot, "shell", false))
       for (const match of output.matchAll(/(?:^|\n)Task:\s*(\S+\/task-\d+)\s+Status:\s*(RUNNING|DONE|COMPLETED|FAILED|CANCELLED|KILLED|EXITED)\b/gi)) {
@@ -2668,6 +2674,7 @@ export class SessionBridgeManager {
         turn.ignoredNativeToolIds.add(id)
       } else {
         this.finishNativeTool(turn, id, tool, end.state !== "completed", `AGY ${task.taskID} ${end.state}.`)
+        this.backgroundShells.markDisplayed(s.sessionID, id)
       }
       if (turn.pendingMcpCalls.size) this.tryFlushToolCalls(s, turn)
     })

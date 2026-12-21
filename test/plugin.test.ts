@@ -3239,6 +3239,55 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     }
   }, 10_000)
 
+  test.skipIf(process.platform !== "linux")("does not queue a second stopped shell after the original card shows cancellation", async () => {
+    const ctx = makeMockCtx()
+    const notices: unknown[] = []
+    ctx.session.synthetic = (notice: unknown) => Effect.sync(() => notices.push(notice))
+    const brain = fs.mkdtempSync(path.join(os.tmpdir(), "acp-cancel-"))
+    const acp = crypto.randomUUID()
+    const root = path.join(brain, acp, ".system_generated")
+    const taskID = `${acp}/task-29`
+    const sessionID = "ses_cancel_test"
+    for (const name of ["messages", "logs"]) fs.mkdirSync(path.join(root, name), { recursive: true })
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      subagentBrain: brain,
+      createProc: ({ onUpdate }) => {
+        const proc = makeIdleFakeProc(async () => {
+          onUpdate?.(acp, { sessionUpdate: "tool_call", toolCallId: "call_29", name: "run_command", rawInput: { CommandLine: "find ." }, status: "in_progress" })
+          onUpdate?.(acp, { sessionUpdate: "tool_call_update", toolCallId: "call_29", status: "failed", rawOutput: "Command was terminated by signal or canceled." })
+          const content = `Tool is running as a background task with task id: ${taskID}\nTask Description: rtk find .`
+          const rows = [29, 30].map((step_index) => JSON.stringify({ step_index, created_at: new Date().toISOString(), status: "RUNNING", content: content.replace("task-29", `task-${step_index}`) }))
+          fs.writeFileSync(path.join(root, "logs", "transcript.jsonl"), rows.join("\n"))
+          const tool = { stepIndex: 29, conversationId: acp, toolCall: { id: "call_29", name: "run_command" } }
+          fs.writeFileSync(path.join(root, "messages", `${crypto.randomUUID()}.json`), JSON.stringify({
+            sender: taskID, recipient: acp, content: `Task id "${taskID}" was canceled with result:\nTool execution was canceled`, sourceMetadata: { tool },
+          }))
+          const sender = `${acp}/task-30`
+          fs.writeFileSync(path.join(root, "messages", `${crypto.randomUUID()}.json`), JSON.stringify({
+            sender, recipient: acp, content: `Task id "${sender}" was canceled with result:\nTool execution was canceled`,
+            sourceMetadata: { tool: { ...tool, stepIndex: 30, toolCall: { id: "call_30", name: "run_command" } } },
+          }))
+          return { stopReason: "end_turn" }
+        })
+        proc.newSession = async () => ({ sessionId: acp })
+        return proc
+      },
+    })
+    try {
+      const result = await bridge.createLanguageModel("gemini-4-neon").doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Find" }] }],
+        headers: { "x-opencode-session-id": sessionID },
+      })
+      const parts = await readAllParts(result.stream)
+      expect(parts.filter((part) => part.toolName === "shell")).toMatchObject([{ type: "tool-call" }, { type: "tool-result", isError: true }])
+      await waitFor(() => notices.length > 0)
+      expect(notices).toMatchObject([{ description: "task-30 · rtk find .", metadata: { state: "cancelled" } }])
+    } finally {
+      await bridge.disposeAll()
+      fs.rmSync(brain, { recursive: true, force: true })
+    }
+  })
+
   test.skipIf(process.platform !== "linux")("tracks AGY tasks without copying stdout, deduplicates events and releases listeners on reset", async () => {
     const ctx = makeMockCtx()
     const brain = fs.mkdtempSync(path.join(os.tmpdir(), "acp-shell-"))
