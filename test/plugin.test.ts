@@ -1200,6 +1200,67 @@ describe("SessionBridgeManager native ACP tool results", () => {
     expect(parts.some((p) => p.type.startsWith("tool-") || p.type === "reasoning-delta")).toBe(false)
   })
 
+  test("dispatches oc.subagent while its ACP wrapper and a background command are still running", async () => {
+    const sessionID = "ses-oc-relay"
+    const headers = { "x-opencode-session-id": sessionID }
+    const args = { agent: "general", prompt: "Review the design" }
+    const wrapper = { ServerName: "oc", ToolName: "subagent", Arguments: args }
+    let server: NonNullable<Parameters<AcpProcess["newSession"]>[0]["mcpServers"]>[number] | undefined
+    const responses: unknown[] = []
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      createProc: ({ onUpdate }) => ({
+        isClosed: false,
+        initialize: async () => {},
+        authenticate: async () => {},
+        newSession: async ({ mcpServers }: Parameters<AcpProcess["newSession"]>[0]) => {
+          server = mcpServers?.[0]
+          return { sessionId: "agy-oc-relay" }
+        },
+        setModel: async () => {},
+        setMode: async () => {},
+        dispose: async () => {},
+        prompt: async (sid: string) => {
+          if (!server) throw new Error("Missing oc relay")
+          onUpdate?.(sid, { sessionUpdate: "tool_call", toolCallId: "run", name: "run_command", status: "in_progress", rawInput: { CommandLine: "review" } })
+          onUpdate?.(sid, { sessionUpdate: "tool_call", toolCallId: "relay", name: "call_mcp_tool", status: "in_progress", rawInput: wrapper })
+          const response = await fetch(server.url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...Object.fromEntries((server.headers ?? []).map(({ name, value }) => [name, value])) },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "subagent", arguments: args } }),
+            signal: AbortSignal.timeout(2000),
+          })
+          responses.push(await response.json())
+          onUpdate?.(sid, { sessionUpdate: "tool_call_update", toolCallId: "relay", status: "completed", rawOutput: "started" })
+          onUpdate?.(sid, { sessionUpdate: "tool_call_update", toolCallId: "run", status: "completed", rawOutput: "done" })
+          return { stopReason: "end_turn" }
+        },
+      }) as unknown as AcpProcess,
+    })
+    try {
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      const first = await readAllParts((await lm.doStream({ headers, prompt: [{ role: "user", content: [{ type: "text", text: "Review" }] }] })).stream)
+      expect(first.at(-1)?.finishReason?.unified).toBe("tool-calls")
+      const call = first.find((part) => part.type === "tool-call" && part.toolName === "subagent")
+      expect(call).toMatchObject({ providerExecuted: false, input: JSON.stringify(args) })
+      const second = await readAllParts((await lm.doStream({ headers, prompt: [{ role: "tool", content: [
+        { type: "tool-result", toolName: "subagent", toolCallId: call.toolCallId, output: { type: "text", value: "started" } },
+      ] }] })).stream)
+      expect(responses).toMatchObject([{ result: { content: [{ type: "text", text: "started" }] } }])
+      expect([...first, ...second].filter((part) => part.type === "tool-call").map((part) => part.toolName)).toEqual(["New Session", "subagent", "shell"])
+      expect(second.at(-1)?.finishReason?.unified).toBe("stop")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("recognizes the oc wrapper when ACP supplies the server name on completion", async () => {
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", toolCallId: "relay", name: "call_mcp_tool", status: "in_progress" },
+      { sessionUpdate: "tool_call_update", toolCallId: "relay", status: "completed", args: { ServerName: "oc", ToolName: "execute" } },
+    ])
+    expect(parts.some((part) => part.type === "tool-call" || part.type === "reasoning-delta")).toBe(false)
+  })
+
   test("shows tool activity as reasoning during compaction", async () => {
     const parts = await streamToolUpdates([
       { sessionUpdate: "tool_call", toolCallId: "read", name: "read_file", rawInput: { Path: "/project/a.txt" }, status: "completed" },

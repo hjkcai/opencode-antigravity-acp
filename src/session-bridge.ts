@@ -31,7 +31,7 @@ import {
   isSyntheticRestartAfterError,
 } from "./history-sanitizer.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
-import { ACP_MCP_CALL, mergeToolUpdate, nativeEditInput, nativeToolDetails, nativeToolDiffs, nativeToolDisplay, nativeToolOutput, nativeToolResultText } from "./native-tool-display.js"
+import { ACP_MCP_CALL, isOpenCodeRelay, mergeToolUpdate, nativeEditInput, nativeToolDetails, nativeToolDiffs, nativeToolDisplay, nativeToolOutput, nativeToolResultText } from "./native-tool-display.js"
 import { readAcpUserInputs, STEER_BOUNDARY_SOURCE, type AcpUserInput } from "./steering.js"
 import { ACP_SUBAGENT_NOTICE_OPTION, ACP_SUBAGENT_RUN_OPTION, isAcpSubagentSession, SubagentSessions } from "./subagent-sessions.js"
 import { isNativeSubagentParent, subagentLaunches, subagentMessage } from "./subagent-transcript.js"
@@ -127,12 +127,6 @@ interface PendingMcpCall {
   abortCleanup?: () => void
   /** agy's own pending ask_question call, closed when the question is shown. */
   readonly nativeToolCallId?: string
-  /**
-   * Question relayed to OpenCode while agy's own ask_question call could not
-   * be identified: flush even if other native tools are still open, so the
-   * user is actually asked instead of the turn hanging.
-   */
-  readonly bypassNativeTools?: boolean
 }
 
 interface UsageRecording {
@@ -2070,7 +2064,6 @@ export class SessionBridgeManager {
         resolved: false,
         resolve,
         nativeToolCallId,
-        bypassNativeTools: nativeToolCallId === undefined,
       })
       this.scheduleFlushToolCalls(s, turn)
     })
@@ -2238,14 +2231,15 @@ export class SessionBridgeManager {
     for (const call of unsent) {
       if (call.nativeToolCallId) settleIds.add(call.nativeToolCallId)
     }
-    const bypass = unsent.some((c) => c.bypassNativeTools)
     for (const id of settleIds) this.settleNativeToolForUserInput(turn, id)
-    // Remaining open native tools block the normal flush. A question with no
-    // identifiable native call may still ask the user, so it is not dropped.
-    if (!bypass && [...turn.activeNativeTools.values()].some((tool) => !NATIVE_TOOL_FINAL_STATUS.has(tool.status ?? ""))) return
+    // oc 的 HTTP 请求可能早于 ACP 工具参数到达。等待原生工具结束会让请求等到自己的结果。
+    // 只有已匹配的 ask_question 需要等其他原生工具完成。
+    const waiting = settleIds.size > 0 && [...turn.activeNativeTools.values()].some((tool) => !NATIVE_TOOL_FINAL_STATUS.has(tool.status ?? ""))
+    const ready = waiting ? unsent.filter((call) => !call.nativeToolCallId) : unsent
+    if (!ready.length) return
     this.closeOpenBlocks(turn)
 
-    for (const call of unsent) {
+    for (const call of ready) {
       call.emittedToOpenCode = true
       turn.dispatchedCallIds.add(call.toolCallId)
       const jsonInput = JSON.stringify(call.args ?? {})
@@ -2499,17 +2493,15 @@ export class SessionBridgeManager {
     const id = update.toolCallId
     if (!id || turn.ignoredNativeToolIds.has(id)) return
     const previous = turn.activeNativeTools.get(id)
-    // Relayed MCP calls already have their own OpenCode tool parts.
-    if (update.name?.startsWith("mcp_oc_")) {
+    if (!previous && update.sessionUpdate !== "tool_call") return
+    const snapshot = mergeToolUpdate(previous, update)
+    // OpenCode 会展示实际调用。AGY 可能分两次发送 call_mcp_tool 和 ServerName。
+    if (isOpenCodeRelay(snapshot, update.name)) {
       turn.activeNativeTools.delete(id)
       turn.ignoredNativeToolIds.add(id)
       if (previous && turn.pendingMcpCalls.size > 0) this.tryFlushToolCalls(s, turn)
       return
     }
-    if (!previous && update.sessionUpdate !== "tool_call") return
-
-    // ACP can supply renderer arguments late, and OpenCode can end a step while a tool is still running.
-    const snapshot = mergeToolUpdate(previous, update)
     turn.activeNativeTools.set(id, snapshot)
     if (!NATIVE_TOOL_FINAL_STATUS.has(snapshot.status ?? "")) return
     if (s.acpSessionId && snapshot.status === "completed" && (snapshot.name === "run_command" || snapshot.name === "manage_task")) {

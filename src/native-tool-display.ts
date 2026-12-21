@@ -64,6 +64,12 @@ export function mergeToolUpdate(previous: AcpSessionUpdate | undefined, update: 
   }
 }
 
+export function isOpenCodeRelay(snapshot: AcpSessionUpdate, latestName?: string): boolean {
+  if (latestName?.startsWith("mcp_oc_")) return true
+  if (snapshot.name !== ACP_MCP_CALL && latestName !== ACP_MCP_CALL) return false
+  return text(record(snapshot.rawInput ?? snapshot.args), "ServerName")?.trim() === "oc"
+}
+
 export function nativeToolDisplay(update: AcpSessionUpdate, diff?: AcpDiff): ToolDisplay {
   const name = normalizedToolName(update.name)
   const raw = update.rawInput ?? update.args
