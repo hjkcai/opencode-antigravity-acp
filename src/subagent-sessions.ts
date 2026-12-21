@@ -48,7 +48,8 @@ export function isAcpSubagentSession(id: string): boolean {
   return id.startsWith(MIRROR_ID_PREFIX)
 }
 
-export function isAcpSubagentNotice(metadata: Record<string, unknown> | undefined): boolean {
+export function isAcpLocalNotice(metadata: Record<string, unknown> | undefined): boolean {
+  if (metadata?.source === "shell") return metadata.acpBackground === true
   return metadata?.source === "subagent" && typeof metadata.childID === "string" && isAcpSubagentSession(metadata.childID)
 }
 

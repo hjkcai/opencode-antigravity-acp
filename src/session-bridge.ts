@@ -34,6 +34,7 @@ import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "
 import { ACP_MCP_CALL, isOpenCodeRelay, mergeToolUpdate, nativeEditInput, nativeToolDetails, nativeToolDiffs, nativeToolDisplay, nativeToolOutput, nativeToolResultText } from "./native-tool-display.js"
 import { readAcpUserInputs, STEER_BOUNDARY_SOURCE, type AcpUserInput } from "./steering.js"
 import { ACP_SUBAGENT_NOTICE_OPTION, ACP_SUBAGENT_RUN_OPTION, isAcpSubagentSession, SubagentSessions } from "./subagent-sessions.js"
+import { BackgroundShells } from "./background-shells.js"
 import { isNativeSubagentParent, subagentLaunches, subagentMessage } from "./subagent-transcript.js"
 import {
   elicitationToQuestions,
@@ -149,6 +150,8 @@ interface ActiveTurn {
   openReasoningId?: string
   partSeq: number
   readonly activeNativeTools: Map<string, AcpSessionUpdate>
+  openShells?: Set<string>
+  detachedShells?: Set<string>
   readonly ignoredNativeToolIds: Set<string>
   subagentCards?: Set<Promise<void>>
   subagentAbort?: AbortController
@@ -501,6 +504,7 @@ export class SessionBridgeManager {
   private cooldownsByBucket = new Map<CooldownBucket, { until: number; reason: string }>()
   private cooldownLoadPromise?: Promise<void> | null
   private disposed = false
+  private readonly backgroundShells: BackgroundShells
   private activeProcs = new Set<AcpProcess>()
   private intentionallyDisposed = new WeakSet<AcpProcess>()
   private warmSpare?: WarmSpare
@@ -527,6 +531,7 @@ export class SessionBridgeManager {
   ) {
     this.onStateChanged = onStateChanged
     this.subagents = new SubagentSessions(ctx, options?.subagentBrain)
+    this.backgroundShells = new BackgroundShells(ctx, options?.subagentBrain)
     this.onCatalogChanged = options?.onCatalogChanged
     this.discoverModelsFn = options?.discoverModels ?? ((cwd) => discoverAcpModels(cwd))
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts))
@@ -1017,6 +1022,7 @@ export class SessionBridgeManager {
   }
 
   private async disposeSessionProcess(session: BridgeSession): Promise<void> {
+    this.backgroundShells.stop(session.sessionID)
     this.untrackWarmedIdle(session.sessionID)
     const proc = session.proc
     if (!proc) return
@@ -1091,6 +1097,7 @@ export class SessionBridgeManager {
   }
 
   async resetSession(sessionID: string): Promise<SessionPublicState> {
+    this.backgroundShells.stop(sessionID)
     this.cancelClosedTabReclaim(sessionID)
     const stoppingSubagents = this.subagents.stop(sessionID, true)
     const s = this.sessions.get(sessionID)
@@ -1164,6 +1171,7 @@ export class SessionBridgeManager {
   }
 
   async deleteSession(sessionID: string): Promise<void> {
+    this.backgroundShells.stop(sessionID)
     this.tabWindows.delete(sessionID)
     this.cancelClosedTabReclaim(sessionID)
     await this.subagents.stop(sessionID, true)
@@ -1209,6 +1217,8 @@ export class SessionBridgeManager {
           } catch {}
         }
         await this.handleInterrupt(sessionID, "Session reset for handoff")
+        this.backgroundShells.stop(sessionID)
+        s.backgroundTasks = undefined
         const settling = s.settlingPrompt
         if (settling) {
           let settleTimer: ReturnType<typeof setTimeout> | undefined
@@ -1458,6 +1468,7 @@ export class SessionBridgeManager {
 
   async disposeAll(): Promise<void> {
     this.disposed = true
+    this.backgroundShells.dispose()
     for (const timer of this.closedTabTimers.values()) clearTimeout(timer)
     this.closedTabTimers.clear()
     this.tabWindows.clear()
@@ -1882,6 +1893,7 @@ export class SessionBridgeManager {
     s.lastError = `agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`
     s.procStartedAt = undefined
     s.backgroundTasks = undefined
+    this.backgroundShells.stop(s.sessionID)
     s.acpSessionId = undefined
     s.acpToolsSignature = undefined
     s.lastModelId = undefined
@@ -2202,6 +2214,7 @@ export class SessionBridgeManager {
 
   private finishSteerStep(turn: ActiveTurn): void {
     turn.parkedForSteer = true
+    this.detachShellCards(turn)
     this.closeOpenBlocks(turn)
     this.emitPart(turn, {
       type: "finish",
@@ -2237,6 +2250,7 @@ export class SessionBridgeManager {
     const waiting = settleIds.size > 0 && [...turn.activeNativeTools.values()].some((tool) => !NATIVE_TOOL_FINAL_STATUS.has(tool.status ?? ""))
     const ready = waiting ? unsent.filter((call) => !call.nativeToolCallId) : unsent
     if (!ready.length) return
+    this.detachShellCards(turn)
     this.closeOpenBlocks(turn)
 
     for (const call of ready) {
@@ -2503,6 +2517,15 @@ export class SessionBridgeManager {
       return
     }
     turn.activeNativeTools.set(id, snapshot)
+    if (snapshot.name === "run_command" && turn.toolDisplay === "blocks" && !turn.openShells?.has(id) && !turn.detachedShells?.has(id)) {
+      const { name, input } = nativeToolDisplay(snapshot)
+      if (name === "shell" && typeof input.command === "string") {
+        this.closeOpenBlocks(turn)
+        this.callNativeTool(turn, id, name, input)
+        const open = turn.openShells ??= new Set()
+        open.add(id)
+      }
+    }
     if (!NATIVE_TOOL_FINAL_STATUS.has(snapshot.status ?? "")) return
     if (s.acpSessionId && snapshot.status === "completed" && (snapshot.name === "run_command" || snapshot.name === "manage_task")) {
       const output = nativeToolResultText(nativeToolOutput(snapshot, "shell", false))
@@ -2587,8 +2610,9 @@ export class SessionBridgeManager {
     }
 
     this.closeOpenBlocks(turn)
-    this.callNativeTool(turn, id, name, input)
-    this.emitPart(turn, { type: "tool-result", toolCallId: ACP_NATIVE_TOOL_ID_PREFIX + id, toolName: name, result, isError, dynamic: true, providerMetadata: ACP_TOOL_METADATA })
+    const resultID = turn.detachedShells?.delete(id) ? `${id}_result` : id
+    if (!turn.openShells?.delete(id)) this.callNativeTool(turn, resultID, name, input)
+    this.emitPart(turn, { type: "tool-result", toolCallId: ACP_NATIVE_TOOL_ID_PREFIX + resultID, toolName: name, result, isError, dynamic: true, providerMetadata: ACP_TOOL_METADATA })
     // Each edit renderer accepts a single file.
     const extraDiffs = usesDiff ? diffs.slice(1) : diffs
     for (const diff of extraDiffs) {
@@ -2617,8 +2641,49 @@ export class SessionBridgeManager {
     turn.ignoredNativeToolIds.add(id)
   }
 
-  private finishPendingNativeTools(turn: ActiveTurn): void {
+  private detachShellCards(turn: ActiveTurn): void {
+    for (const id of turn.openShells ?? []) {
+      this.closeOpenBlocks(turn)
+      const detached = turn.detachedShells ??= new Set()
+      detached.add(id)
+      const result = { type: "content", value: [{ type: "text", text: "Command still running in AGY at the end of this step." }] }
+      this.emitPart(turn, { type: "tool-result", toolCallId: ACP_NATIVE_TOOL_ID_PREFIX + id, toolName: "shell", result, isError: false, dynamic: true, providerMetadata: ACP_TOOL_METADATA })
+    }
+    turn.openShells?.clear()
+  }
+
+  private watchBackgroundShells(s: BridgeSession, acpID: string): void {
+    this.backgroundShells.watch(s.sessionID, acpID, () => !!s.activeTurn, (task, end) => {
+      if (s.acpSessionId !== acpID) return
+      const tasks = s.backgroundTasks ??= new Map()
+      tasks.set(task.taskID, !end)
+      const turn = s.activeTurn
+      // 启动记录只有命令文本，同名命令可能并发执行。等消息提供调用 ID 后才能关联卡片。
+      const id = end?.callID
+      if (!turn || !id) return
+      const tool = turn.activeNativeTools.get(id)
+      if (tool?.name !== "run_command") return
+      if (turn.detachedShells?.delete(id)) {
+        turn.activeNativeTools.delete(id)
+        turn.ignoredNativeToolIds.add(id)
+      } else {
+        this.finishNativeTool(turn, id, tool, end.state !== "completed", `AGY ${task.taskID} ${end.state}.`)
+      }
+      if (turn.pendingMcpCalls.size) this.tryFlushToolCalls(s, turn)
+    })
+  }
+
+  private finishPendingNativeTools(turn: ActiveTurn, sessionID?: string): void {
     for (const [id, tool] of turn.activeNativeTools) {
+      // 此处当前回复已结束。只提示后台存在相同命令，不推断它的任务编号。
+      if (sessionID && tool.name === "run_command" && this.backgroundShells.hasCommand(sessionID, nativeToolDisplay(tool).input.command)) {
+        if (!turn.detachedShells?.has(id)) this.finishNativeTool(turn, id, tool, false, "Running in background (AGY).")
+        continue
+      }
+      if (turn.detachedShells?.has(id)) {
+        this.finishNativeTool(turn, id, tool, false, "AGY has not reported a final status for this command.")
+        continue
+      }
       if (tool.status === "completed") {
         this.finishNativeTool(turn, id, tool, false)
         continue
@@ -2653,7 +2718,7 @@ export class SessionBridgeManager {
     turn.pendingMcpCalls.clear()
     turn.dispatchedCallIds.clear()
 
-    this.finishPendingNativeTools(turn)
+    this.finishPendingNativeTools(turn, s.sessionID)
     this.closeOpenBlocks(turn)
 
     const stopReason = turn.promptResult?.stopReason
@@ -2683,6 +2748,7 @@ export class SessionBridgeManager {
     const ownsStream = () => s.activeTurn === turn && turn.promptRequest === prompt && turn.controller === controller && !turn.interrupted
     if (turn.steerBoundary?.pending) await turn.steerBoundary.pending
     if (turn.subagentCards?.size) await Promise.all(turn.subagentCards)
+    if (turn.openShells?.size || turn.detachedShells?.size) await this.backgroundShells.refresh(s.sessionID)
     if (!controller || !ownsStream() || turn.usageRecording) return
     const usage = buildUsage(turn.promptResult?.usage, s.lastContextUsed)
     const split = splitContextUsage(usage, s.lastContextUsed)
@@ -3078,7 +3144,7 @@ export class SessionBridgeManager {
 
               if (canSteer) {
                 const blocks = steers.flatMap(({ message }) => buildThinAcpPromptBlocks([message]))
-                if (existingTurn.promptSettled) bridge.finishPendingNativeTools(existingTurn)
+                if (existingTurn.promptSettled) bridge.finishPendingNativeTools(existingTurn, sessionID)
                 bridge.startTurnPrompt(s, existingTurn, steerProc, steerSession, blocks, { inputs: steers, afterQuestion })
               }
 
@@ -3330,6 +3396,7 @@ export class SessionBridgeManager {
         }
         s.lastContextUsed = undefined
         s.activeTurn = turn
+        bridge.watchBackgroundShells(s, acpSessionId)
         bridge.notifyChanged(sessionID)
 
         const stream = bridge.createBoundStream(s, turn, options.abortSignal, () => {

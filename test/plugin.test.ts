@@ -38,6 +38,7 @@ import {
   stripUnsafeInternalLines,
 } from "../src/history-sanitizer.js"
 import { McpRelayServer } from "../src/mcp-relay.js"
+import { BackgroundShells } from "../src/background-shells.js"
 import { elicitationToQuestions, parseQuestionToolAnswers } from "../src/question-bridge.js"
 import { createAcpUserIdTag, markAcpSteerBoundary } from "../src/steering.js"
 import { ACP_SUBAGENT_NOTICE_OPTION, ACP_SUBAGENT_RUN_OPTION, SubagentSessions } from "../src/subagent-sessions.js"
@@ -350,7 +351,12 @@ describe("OpenCode Steer", () => {
       const first = await lm.doStream(withUserIds(headers, [user("start")], ["original"]))
       update("agy-steer", { sessionUpdate: "tool_call", toolCallId: "shell", name: "run_command", kind: "execute", status: "in_progress", rawInput: { CommandLine: "sleep 1" } })
       bridge.trackInboxInput(sid, "withdrawn", "steer")
-      expect((await readAllParts(first.stream)).at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "steer" } })
+      const firstParts = await readAllParts(first.stream)
+      expect(firstParts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "steer" } })
+      expect(firstParts.filter((part) => part.toolName === "shell")).toMatchObject([
+        { type: "tool-call", providerExecuted: true, toolCallId: ACP_NATIVE_TOOL_ID_PREFIX + "shell" },
+        { type: "tool-result", isError: false, toolCallId: ACP_NATIVE_TOOL_ID_PREFIX + "shell" },
+      ])
       bridge.settleInboxInput(sid, "withdrawn", false)
       const resumed = await lm.doStream(withUserIds(headers, [user("start")], ["original"], true))
       expect(requests).toHaveLength(1)
@@ -807,6 +813,20 @@ describe("SessionBridgeManager native ACP tool results", () => {
     }
   }
 
+  test("opens two identical shell commands before either result and settles them in reverse order", async () => {
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", toolCallId: "a", name: "run_command", status: "in_progress", rawInput: { CommandLine: "pwd" } },
+      { sessionUpdate: "tool_call", toolCallId: "b", name: "run_command", status: "pending" },
+      { sessionUpdate: "tool_call_update", toolCallId: "b", status: "in_progress", rawInput: { CommandLine: "pwd" } },
+      { sessionUpdate: "tool_call_update", toolCallId: "b", status: "completed", rawOutput: "second" },
+      { sessionUpdate: "tool_call_update", toolCallId: "a", status: "completed", rawOutput: "first" },
+    ])
+    expect(parts.filter((part) => part.toolName === "shell").map((part) => [part.type, part.toolCallId])).toEqual([
+      ["tool-call", ACP_NATIVE_TOOL_ID_PREFIX + "a"], ["tool-call", ACP_NATIVE_TOOL_ID_PREFIX + "b"],
+      ["tool-result", ACP_NATIVE_TOOL_ID_PREFIX + "b"], ["tool-result", ACP_NATIVE_TOOL_ID_PREFIX + "a"],
+    ])
+  })
+
   test("keeps the announced tool name on terminal updates with an omitted or changed name", async () => {
     const parts = await streamToolUpdates([
       { sessionUpdate: "tool_call", toolCallId: "read", name: "read_file", status: "pending", rawInput: { Path: "/project/a.txt" } },
@@ -817,8 +837,8 @@ describe("SessionBridgeManager native ACP tool results", () => {
 
     const calls = parts.filter((p) => p.type === "tool-call")
     expect(calls.map((p) => [p.toolCallId, p.toolName])).toEqual([
-      [ACP_NATIVE_TOOL_ID_PREFIX + "read", "read"],
       [ACP_NATIVE_TOOL_ID_PREFIX + "run", "shell"],
+      [ACP_NATIVE_TOOL_ID_PREFIX + "read", "read"],
     ])
     const results = parts.filter((p) => p.type === "tool-result")
     expect(results.map((p) => [p.toolCallId, p.toolName, p.result, p.isError])).toEqual([
@@ -1246,7 +1266,9 @@ describe("SessionBridgeManager native ACP tool results", () => {
         { type: "tool-result", toolName: "subagent", toolCallId: call.toolCallId, output: { type: "text", value: "started" } },
       ] }] })).stream)
       expect(responses).toMatchObject([{ result: { content: [{ type: "text", text: "started" }] } }])
-      expect([...first, ...second].filter((part) => part.type === "tool-call").map((part) => part.toolName)).toEqual(["New Session", "subagent", "shell"])
+      expect(first.filter((part) => part.type === "tool-call").map((part) => part.toolName)).toEqual(["New Session", "shell", "subagent"])
+      expect(first.find((part) => part.type === "tool-result" && part.toolName === "shell")).toMatchObject({ isError: false })
+      expect(second.filter((part) => part.toolName === "shell").map((part) => part.toolCallId)).toEqual(Array(2).fill(ACP_NATIVE_TOOL_ID_PREFIX + "run_result"))
       expect(second.at(-1)?.finishReason?.unified).toBe("stop")
     } finally {
       await bridge.disposeAll()
@@ -3217,6 +3239,56 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     }
   }, 10_000)
 
+  test.skipIf(process.platform !== "linux")("tracks AGY tasks without copying stdout, deduplicates events and releases listeners on reset", async () => {
+    const ctx = makeMockCtx()
+    const brain = fs.mkdtempSync(path.join(os.tmpdir(), "acp-shell-"))
+    const acp = crypto.randomUUID()
+    const root = path.join(brain, acp, ".system_generated")
+    const notices: { metadata: { state: string } }[] = []
+    ctx.session.synthetic = (notice: typeof notices[number]) => Effect.sync(() => notices.push(notice))
+    const commands: string[] = []
+    const watcher = new BackgroundShells(ctx, brain, async (command) => { commands.push(command) })
+    const running = new Set<string>()
+    const endTask = (stepIndex: number, status: string) => {
+      const sender = `${acp}/task-${stepIndex}`
+      const tool = { conversationId: acp, stepIndex, toolCall: { name: "run_command", id: `call_${stepIndex}` } }
+      const content = `Task id "${sender}" ${status} with result:\nCommand exited with code 1.`
+      fs.writeFileSync(path.join(root, "messages", `${crypto.randomUUID()}.json`), JSON.stringify({ sender, recipient: acp, sourceMetadata: { tool }, content }))
+    }
+    try {
+      for (const name of ["logs", "messages", "tasks"]) fs.mkdirSync(path.join(root, name), { recursive: true })
+      watcher.watch("ses_test", acp, () => true, (task, end) => end ? running.delete(task.taskID) : running.add(task.taskID))
+      for (const n of [1, 2, 3]) {
+        const content = `Tool is running as a background task with task id: ${acp}/task-${n}\nTask Description: echo ORIGINAL_COMMAND`
+        const row = { step_index: n, created_at: new Date().toISOString(), status: "RUNNING", content }
+        fs.appendFileSync(path.join(root, "logs", "transcript.jsonl"), JSON.stringify(row) + "\n")
+        fs.writeFileSync(path.join(root, "tasks", `task-${n}.log`), "Z".repeat(1024 * 1024))
+      }
+      await waitFor(() => commands.length === 3)
+      expect(running.size).toBe(3)
+      const listeners = commands.map((command) => Bun.spawn(["sh", "-c", command], { stdout: "pipe" }))
+      endTask(1, "finished")
+      endTask(1, "finished")
+      endTask(2, "was canceled")
+      await waitFor(() => notices.length === 2)
+      expect(notices.map((n) => n.metadata.state).sort()).toEqual(["cancelled", "error"])
+      expect(notices[0]).toMatchObject({ delivery: "queue", resume: false, metadata: { source: "shell", acpBackground: true } })
+      expect([...running]).toEqual([`${acp}/task-3`])
+      watcher.stop("ses_test")
+      for (const listener of listeners) {
+        const output = await new Response(listener.stdout).text()
+        expect(output).toContain(".log")
+        expect(output.length).toBeLessThan(512)
+        expect(await listener.exited).toBe(0)
+      }
+      expect(commands.join("")).not.toContain("ORIGINAL_COMMAND")
+      expect(commands).toHaveLength(3)
+    } finally {
+      watcher.dispose()
+      fs.rmSync(brain, { recursive: true, force: true })
+    }
+  }, 10000)
+
   test("tab reclamation waits for both the ACP turn and a background command to finish", async () => {
     const sessionID = "ses_tab_background"
     const acpSessionID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
@@ -4600,10 +4672,7 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     await bridge.disposeAll()
   })
 
-  test("never settles an unrelated native tool when the elicitation arrives first", async () => {
-    // Elicitation arrives before agy's ask_question tool_call update, so only
-    // an unrelated running tool is visible. The bridge must not fabricate that
-    // tool's result; the question is still asked.
+  test("keeps an unrelated shell's eventual result when the elicitation arrives first", async () => {
     const { bridge, lm, headers, user, responses } = makeQuestionBridge(
       true,
       (onUpdate, sid) => onUpdate(sid, { sessionUpdate: "tool_call", toolCallId: "run", name: "run_command", status: "in_progress", rawInput: { CommandLine: "printf done" } }),
@@ -4612,7 +4681,10 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     const parts = await readAllParts((await lm.doStream({ prompt: [user], headers } as any)).stream)
     const question = parts.find((p) => p.type === "tool-call" && p.toolName === "question")
     expect(question).toBeDefined()
-    expect(parts.some((p) => p.id === ACP_NATIVE_TOOL_ID_PREFIX + "run" || p.toolCallId === ACP_NATIVE_TOOL_ID_PREFIX + "run")).toBe(false)
+    expect(parts.filter((p) => p.toolCallId === ACP_NATIVE_TOOL_ID_PREFIX + "run")).toMatchObject([
+      { type: "tool-call", toolName: "shell" },
+      { type: "tool-result", isError: false },
+    ])
     const output = 'User has answered your questions: "What is your favorite color?"="Red", "Which pets?"="Unanswered", "Anything else?"="Unanswered". You can now continue with the user\'s answers in mind.'
     const { stream } = await lm.doStream({
       prompt: [
@@ -4622,7 +4694,7 @@ describe("Antigravity questions via OpenCode's question tool", () => {
       headers,
     })
     const resumed = await readAllParts(stream)
-    expect(resumed.filter((p) => p.toolCallId === ACP_NATIVE_TOOL_ID_PREFIX + "run")).toMatchObject([
+    expect(resumed.filter((p) => p.toolCallId === ACP_NATIVE_TOOL_ID_PREFIX + "run_result")).toMatchObject([
       { type: "tool-call", toolName: "shell" },
       { type: "tool-result", result: { type: "content", value: [{ type: "text", text: "done" }] }, isError: false },
     ])

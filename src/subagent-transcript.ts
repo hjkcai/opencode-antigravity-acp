@@ -107,6 +107,62 @@ export function isNativeSubagentParent(id: string): boolean {
   return NATIVE_SESSION_ID.test(id)
 }
 
+export interface AgyBackgroundCommand {
+  readonly taskID: string
+  readonly command: string
+  readonly started: number
+}
+
+export interface AgyTaskEnd {
+  readonly taskID: string
+  readonly callID?: string
+  readonly state: "completed" | "error" | "cancelled"
+  readonly exit?: number
+}
+
+// AGY 的 transcript 在命令结束后仍可能保留 RUNNING，终态以任务消息为准。
+export async function readBackgroundCommands(brain: string, sessionID: string, since: number, stamp: string | undefined, seen: Set<string>) {
+  if (!isNativeSubagentParent(sessionID)) return
+  const root = await openBrain(brain)
+  if (!root) return
+  try {
+    const base = [sessionID, ".system_generated"]
+    const transcript = await managedFile(root, [...base, "logs", "transcript.jsonl"], TRANSCRIPT_LIMIT, stamp, true).catch(() => undefined)
+    const commands: AgyBackgroundCommand[] = []
+    for (const line of transcript?.text.split("\n") ?? []) {
+      if (!line.includes("Tool is running as a background task")) continue
+      const row = object(parseJson(line))
+      const started = Date.parse(String(row.created_at))
+      if (row.status !== "RUNNING" || !Number.isFinite(started) || started < since || typeof row.content !== "string") continue
+      const match = /^Tool is running as a background task with task id: (\S+\/task-\d+)\r?\nTask Description: ([\s\S]+?)(?:\r?\nTask logs are available at:|$)/m.exec(row.content)
+      if (!match || match[1] !== `${sessionID}/task-${row.step_index}`) continue
+      commands.push({ taskID: match[1], command: match[2], started })
+    }
+    const ends: AgyTaskEnd[] = []
+    const mailbox = [...base, "messages"]
+    for (const file of await managedEntries(root, mailbox)) {
+      if (seen.has(file) || !file.endsWith(".json") || !NATIVE_SESSION_ID.test(file.slice(0, -5))) continue
+      const entry = await managedJson(root, [...mailbox, file])
+      if (!entry) continue
+      seen.add(file)
+      const message = object(entry)
+      const tool = object(object(message.sourceMetadata).tool)
+      const taskID = `${sessionID}/task-${tool.stepIndex}`
+      if (message.sender !== taskID || message.recipient !== sessionID || tool.conversationId !== sessionID) continue
+      const content = nonempty(message.content)
+      if (!content) continue
+      const cancelled = content.startsWith(`Task id "${taskID}" was canceled with result:`)
+      if (!cancelled && !content.startsWith(`Task id "${taskID}" finished with result:`)) continue
+      const exitCode = /(?:^|\n)Command exited with code (-?\d+)\./.exec(content)?.[1]
+      const exit = exitCode === undefined ? undefined : Number(exitCode)
+      ends.push({ taskID, callID: nonempty(object(tool.toolCall).id), state: cancelled ? "cancelled" : exit ? "error" : "completed", exit })
+    }
+    return { commands, ends, stamp: transcript?.stamp ?? stamp }
+  } finally {
+    await root.close()
+  }
+}
+
 export async function readBackgroundTaskUpdates(brain: string, sessionID: string, startedAt: number): Promise<ReadonlyMap<string, boolean>> {
   const updates = new Map<string, boolean>()
   if (!isNativeSubagentParent(sessionID)) return updates
@@ -122,7 +178,7 @@ export async function readBackgroundTaskUpdates(brain: string, sessionID: string
       if (!taskID?.startsWith(`${sessionID}/task-`) || message.recipient !== sessionID || !content) continue
       const timestamp = typeof message.timestamp === "string" ? Date.parse(message.timestamp) : NaN
       if (timestamp < startedAt) continue
-      if (content.startsWith(`Task id "${taskID}" finished with result:`)) updates.set(taskID, false)
+      if (content.startsWith(`Task id "${taskID}" finished with result:`) || content.startsWith(`Task id "${taskID}" was canceled with result:`)) updates.set(taskID, false)
       if (content.startsWith("Background command is still running") && !updates.has(taskID)) updates.set(taskID, true)
     }
     return updates
@@ -472,18 +528,18 @@ async function managedJson(root: FileHandle, segments: readonly string[]): Promi
   return file && parseJson(file.text)
 }
 
-async function managedFile(root: FileHandle, segments: readonly string[], limit: number, previousStamp?: string): Promise<{ stamp: string; text: string } | undefined> {
+async function managedFile(root: FileHandle, segments: readonly string[], limit: number, previousStamp?: string, tail = false): Promise<{ stamp: string; text: string } | undefined> {
   const file = await openManaged(root, segments, 0)
   if (!file) return
   try {
     const info = await file.stat()
     if (!info.isFile()) return
-    if (info.size > limit) throw new TranscriptTooLargeError("The local Antigravity transcript exceeded the display size limit.")
+    if (!tail && info.size > limit) throw new TranscriptTooLargeError("The local Antigravity transcript exceeded the display size limit.")
     const stamp = `${info.ino}:${info.mtimeMs}:${info.size}`
     if (stamp === previousStamp) return
-    const buffer = Buffer.alloc(info.size)
-    const { bytesRead } = await file.read(buffer, 0, buffer.length, 0)
-    if (bytesRead !== info.size) return
+    const buffer = Buffer.alloc(Math.min(info.size, limit))
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, info.size - buffer.length)
+    if (bytesRead !== buffer.length) return
     return { stamp, text: buffer.toString("utf8") }
   } finally {
     await file.close()
