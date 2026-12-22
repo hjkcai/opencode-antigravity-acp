@@ -53,6 +53,10 @@ export function isAcpLocalNotice(metadata: Record<string, unknown> | undefined):
   return metadata?.source === "subagent" && typeof metadata.childID === "string" && isAcpSubagentSession(metadata.childID)
 }
 
+export function isTrackedNotice(metadata: Record<string, unknown> | undefined): boolean {
+  return isAcpLocalNotice(metadata) || (metadata?.source === "subagent" && typeof metadata.childID === "string" && metadata.childID.length > 0)
+}
+
 export function subagentRunID(metadata: Record<string, unknown> | undefined): string | undefined {
   return typeof metadata?.[ACP_SUBAGENT_RUN_OPTION] === "string" ? metadata[ACP_SUBAGENT_RUN_OPTION] : undefined
 }

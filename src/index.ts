@@ -12,7 +12,7 @@ import {
 import { AcpRpc } from "./rpc.js"
 import { SessionBridgeManager } from "./session-bridge.js"
 import { createAcpUserIdTag, markAcpSteerBoundary, STEER_BOUNDARY_SOURCE } from "./steering.js"
-import { ACP_SUBAGENT_NOTICE_OPTION, ACP_SUBAGENT_RUN_OPTION, isAcpLocalNotice, isAcpSubagentSession, subagentRunID } from "./subagent-sessions.js"
+import { ACP_SUBAGENT_NOTICE_OPTION, ACP_SUBAGENT_RUN_OPTION, isAcpLocalNotice, isAcpSubagentSession, isTrackedNotice, subagentRunID } from "./subagent-sessions.js"
 
 function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
   return models.map((m) => ({
@@ -130,17 +130,15 @@ export default Plugin.define({
           }
           const lastAssistant = input.messages.findLastIndex((message) => message.role === "assistant")
           const pending = input.messages.slice(lastAssistant + 1).filter((message) => message.role === "user" && message.metadata?.source !== STEER_BOUNDARY_SOURCE)
-          // AGY 已经收到子代理和后台命令的结果，展示通知无需再发起模型请求。
+          // AGY 已收到镜像子代理和后台命令的结果。OpenCode 原生子代理的报告仍需转发。
           if (input.model.providerID === ACP_PROVIDER_ID && pending.length && pending.every((message) => isAcpLocalNotice(message.metadata))) {
             input.options[ACP_SUBAGENT_NOTICE_OPTION] = true
           }
           input.messages = input.messages.filter((message, index) => {
-            if (isAcpLocalNotice(message.metadata)) {
-              if (index > lastAssistant && message.id && input.model.providerID === ACP_PROVIDER_ID) {
-                bridge.observeDeliveredSubagentNotice(input.sessionID, message.id)
-              }
-              return false
+            if (index > lastAssistant && message.role === "user" && message.id && input.model.providerID === ACP_PROVIDER_ID) {
+              bridge.observeDeliveredSubagentNotice(input.sessionID, message.id, message.metadata)
             }
+            if (isAcpLocalNotice(message.metadata)) return false
             if (message.metadata?.source !== STEER_BOUNDARY_SOURCE) return true
             if (index > lastAssistant && input.model.providerID === ACP_PROVIDER_ID) markAcpSteerBoundary(input.options)
             return false
@@ -299,7 +297,7 @@ export default Plugin.define({
                 }
                 if (evt.type === "session.inbox.enqueued") {
                   const { item, inboxID } = evt.data
-                  if (item.type === "user" || (item.type === "synthetic" && isAcpLocalNotice(item.payload.metadata))) {
+                  if (item.type === "user" || (item.type === "synthetic" && isTrackedNotice(item.payload.metadata))) {
                     bridge.trackInboxInput(sid, inboxID, item.delivery)
                   }
                   return

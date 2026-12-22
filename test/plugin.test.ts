@@ -41,7 +41,7 @@ import { McpRelayServer } from "../src/mcp-relay.js"
 import { BackgroundShells } from "../src/background-shells.js"
 import { elicitationToQuestions, parseQuestionToolAnswers } from "../src/question-bridge.js"
 import { createAcpUserIdTag, markAcpSteerBoundary } from "../src/steering.js"
-import { ACP_SUBAGENT_NOTICE_OPTION, ACP_SUBAGENT_RUN_OPTION, SubagentSessions } from "../src/subagent-sessions.js"
+import { ACP_SUBAGENT_NOTICE_OPTION, ACP_SUBAGENT_RUN_OPTION, isAcpLocalNotice, SubagentSessions } from "../src/subagent-sessions.js"
 import {
   SessionBridgeManager,
   quotaBucketForModel,
@@ -117,7 +117,55 @@ function captureAdditionalUsage(ctx: ReturnType<typeof makeMockCtx>, bridge: Ses
   return recordings
 }
 
+const mirrorNotice = { source: "subagent", childID: "ses_acp_child_fixture", state: "completed" }
+
 describe("OpenCode Steer", () => {
+  test("forwards OpenCode reports together on Steer while filtering the AGY mirror notice", async () => {
+    const sid = "ses-mixed-reports"
+    const headers = { "x-opencode-session-id": sid }
+    const original = Promise.withResolvers<AcpPromptResult>()
+    const requests: Array<readonly AcpContentBlock[]> = []
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      createProc: () => ({
+        isClosed: false,
+        initialize: async () => ({}), authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "agy-mixed" }),
+        setModel: async () => {}, setMode: async () => {}, dispose: async () => {},
+        prompt: (_id: string, blocks: readonly AcpContentBlock[]) => {
+          requests.push(blocks)
+          return requests.length === 1 ? original.promise : Promise.resolve({ stopReason: "end_turn" })
+        },
+      }) as AcpProcess,
+    })
+    const user = (text: string) => ({ role: "user" as const, content: [{ type: "text" as const, text }] })
+    const reports = [
+      { id: "gpt", metadata: { source: "subagent", childID: "ses_gpt", state: "completed" }, text: '<background-result kind="subagent" sessionID="ses_gpt">Needs Revision\n完整报告</background-result>' },
+      { id: "mirror", metadata: mirrorNotice, text: "Already delivered by AGY" },
+      { id: "other", metadata: { source: "subagent", childID: "ses_other", state: "error" }, text: '<background-result kind="subagent" sessionID="ses_other" state="error">Failed</background-result>' },
+    ]
+    try {
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      const first = await lm.doStream(withUserIds(headers, [user("Review")], ["start"]))
+      bridge.trackInboxInput(sid, "gpt", "steer")
+      bridge.trackInboxInput(sid, "mirror", "steer")
+      expect((await readAllParts(first.stream)).at(-1)?.finishReason.raw).toBe("steer")
+      bridge.settleInboxInput(sid, "gpt", true)
+      for (const report of reports) bridge.observeDeliveredSubagentNotice(sid, report.id, report.metadata)
+      bridge.trackInboxInput(sid, "other", "steer")
+      const forwarded = reports.filter((report) => !isAcpLocalNotice(report.metadata))
+      const next = await lm.doStream(withUserIds(headers, [user("Review"), ...forwarded.map((r) => user(r.text))], ["start", ...forwarded.map((r) => r.id)], true))
+      original.resolve({ stopReason: "end_turn" })
+      await readAllParts(next.stream)
+      expect(requests).toEqual([
+        [{ type: "text", text: "Review" }],
+        [{ type: "text", text: reports[0].text }, { type: "text", text: reports[2].text }],
+      ])
+    } finally {
+      original.resolve({})
+      await bridge.disposeAll()
+    }
+  })
+
   test.each(["none", "before reservation", "during reservation"])("delivers a subagent notice on the original ACP request (interaction: %s)", async (interaction) => {
     const original = Promise.withResolvers<AcpPromptResult>()
     const reservation = Promise.withResolvers<void>()
@@ -173,7 +221,7 @@ describe("OpenCode Steer", () => {
 
       expect((await readAllParts(first.stream)).at(-1)?.finishReason.raw).toBe("steer")
       expect(boundaries).toBe(1)
-      for (const id of ["notice-1", "notice-2", "notice-3"]) bridge.observeDeliveredSubagentNotice(sid, id)
+      for (const id of ["notice-1", "notice-2", "notice-3"]) bridge.observeDeliveredSubagentNotice(sid, id, mirrorNotice)
       bridge.trackInboxInput(sid, "notice-3", "steer")
       const resumed = await lm.doStream({
         prompt,
@@ -373,7 +421,7 @@ describe("OpenCode Steer", () => {
       bridge.trackInboxInput(sid, "subagent-notice", "steer")
       bridge.trackInboxInput(sid, "second", "steer")
       expect((await readAllParts(afterQueue.stream)).at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "steer" } })
-      bridge.observeDeliveredSubagentNotice(sid, "subagent-notice")
+      bridge.observeDeliveredSubagentNotice(sid, "subagent-notice", mirrorNotice)
       bridge.settleInboxInput(sid, "queued", true)
       bridge.settleInboxInput(sid, "second", true)
       const next = await lm.doStream(withUserIds(headers, [user("start"), user("same text"), user("same text")], ["original", "queued", "second"]))
@@ -4639,7 +4687,7 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     const output =
       'User has answered your questions: "What is your favorite color?"="(Recommended) Blue", ' +
       '"Which pets?"="Cat", "Anything else?"="Unanswered". You can now continue with the user\'s answers in mind.'
-    if (withNotice) bridge.observeDeliveredSubagentNotice(headers["x-opencode-session-id"], "notice")
+    if (withNotice) bridge.observeDeliveredSubagentNotice(headers["x-opencode-session-id"], "notice", mirrorNotice)
     const second = await readAllParts(
       (
         await lm.doStream({

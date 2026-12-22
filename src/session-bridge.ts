@@ -33,7 +33,7 @@ import {
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
 import { ACP_MCP_CALL, isOpenCodeRelay, mergeToolUpdate, nativeEditInput, nativeToolDetails, nativeToolDiffs, nativeToolDisplay, nativeToolOutput, nativeToolResultText } from "./native-tool-display.js"
 import { readAcpUserInputs, STEER_BOUNDARY_SOURCE, type AcpUserInput } from "./steering.js"
-import { ACP_SUBAGENT_NOTICE_OPTION, ACP_SUBAGENT_RUN_OPTION, isAcpSubagentSession, SubagentSessions } from "./subagent-sessions.js"
+import { ACP_SUBAGENT_NOTICE_OPTION, ACP_SUBAGENT_RUN_OPTION, isAcpLocalNotice, isAcpSubagentSession, isTrackedNotice, SubagentSessions } from "./subagent-sessions.js"
 import { BackgroundShells } from "./background-shells.js"
 import { isNativeSubagentParent, subagentLaunches, subagentMessage } from "./subagent-transcript.js"
 import {
@@ -1291,9 +1291,14 @@ export class SessionBridgeManager {
     if (s && delivery === "steer") this.parkForSteering(s)
   }
 
-  observeDeliveredSubagentNotice(sessionID: string, inboxID: string): void {
+  observeDeliveredSubagentNotice(sessionID: string, inboxID: string, metadata: Record<string, unknown> | undefined): void {
+    if (!isTrackedNotice(metadata)) return
+    if (this.sessions.get(sessionID)?.activeTurn?.seenInputs?.has(inboxID)) return
     // 会话上下文来自已写入的历史，可能先于订阅收到 InboxDelivered。
-    this.getOrCreateInbox(sessionID).set(inboxID, { delivered: true })
+    const inbox = this.getOrCreateInbox(sessionID)
+    const previous = inbox.get(inboxID)
+    inbox.set(inboxID, { delivered: true, delivery: isAcpLocalNotice(metadata) ? undefined : "steer" })
+    previous?.onSettled?.()
   }
 
   changeInboxDelivery(sessionID: string, inboxID: string, delivery: InboxDelivery): void {
