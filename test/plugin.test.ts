@@ -3352,29 +3352,35 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     const commands: string[] = []
     const watcher = new BackgroundShells(ctx, brain, async (command) => { commands.push(command) })
     const running = new Set<string>()
-    const endTask = (stepIndex: number, status: string) => {
+    const endTask = (stepIndex: number, status: string, exit = 1) => {
       const sender = `${acp}/task-${stepIndex}`
       const tool = { conversationId: acp, stepIndex, toolCall: { name: "run_command", id: `call_${stepIndex}` } }
-      const content = `Task id "${sender}" ${status} with result:\nCommand exited with code 1.`
+      const content = `Task id "${sender}" ${status} with result:\nCommand exited with code ${exit}.`
       fs.writeFileSync(path.join(root, "messages", `${crypto.randomUUID()}.json`), JSON.stringify({ sender, recipient: acp, sourceMetadata: { tool }, content }))
     }
     try {
       for (const name of ["logs", "messages", "tasks"]) fs.mkdirSync(path.join(root, name), { recursive: true })
       watcher.watch("ses_test", acp, () => true, (task, end) => end ? running.delete(task.taskID) : running.add(task.taskID))
-      for (const n of [1, 2, 3]) {
+      for (const n of [1, 2, 3, 4, 5]) {
         const content = `Tool is running as a background task with task id: ${acp}/task-${n}\nTask Description: echo ORIGINAL_COMMAND`
         const row = { step_index: n, created_at: new Date().toISOString(), status: "RUNNING", content }
         fs.appendFileSync(path.join(root, "logs", "transcript.jsonl"), JSON.stringify(row) + "\n")
         fs.writeFileSync(path.join(root, "tasks", `task-${n}.log`), "Z".repeat(1024 * 1024))
       }
-      await waitFor(() => commands.length === 3)
-      expect(running.size).toBe(3)
+      await waitFor(() => commands.length === 5)
+      expect(running.size).toBe(5)
       const listeners = commands.map((command) => Bun.spawn(["sh", "-c", command], { stdout: "pipe" }))
       endTask(1, "finished")
       endTask(1, "finished")
       endTask(2, "was canceled")
-      await waitFor(() => notices.length === 2)
-      expect(notices.map((n) => n.metadata.state).sort()).toEqual(["cancelled", "error"])
+      watcher.markDisplayed("ses_test", "call_4")
+      watcher.markDisplayed("ses_test", "call_5")
+      endTask(4, "finished", 0)
+      endTask(4, "finished", 0)
+      endTask(5, "finished", 1)
+      await waitFor(() => notices.length >= 3)
+      expect(notices.map((n) => n.metadata.state).sort()).toEqual(["cancelled", "completed", "error"])
+      expect(notices.find((n) => n.metadata.state === "completed")).toMatchObject({ description: "task-4 · echo ORIGINAL_COMMAND", metadata: { exit: 0 } })
       expect(notices[0]).toMatchObject({ delivery: "queue", resume: false, metadata: { source: "shell", acpBackground: true } })
       expect([...running]).toEqual([`${acp}/task-3`])
       watcher.stop("ses_test")
@@ -3385,7 +3391,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
         expect(await listener.exited).toBe(0)
       }
       expect(commands.join("")).not.toContain("ORIGINAL_COMMAND")
-      expect(commands).toHaveLength(3)
+      expect(commands).toHaveLength(5)
     } finally {
       watcher.dispose()
       fs.rmSync(brain, { recursive: true, force: true })

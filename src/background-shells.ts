@@ -117,8 +117,9 @@ export class BackgroundShells {
       const dir = watch.leases.get(end.taskID)
       if (dir) void release(dir)
       watch.leases.delete(end.taskID)
-      // ACP 和任务文件可能先后报告同一结果。已写入工具卡片时，避免在回复末尾再投递一次。
-      if (!end.callID || !watch.displayed.delete(end.callID)) void this.notify(watch, task, end).catch(() => {})
+      // 后台任务成功时保留 Finished 时间线提示。卡片已显示的失败和取消无需重复提醒。
+      const displayed = end.callID && watch.displayed.delete(end.callID)
+      if (end.state === "completed" || !displayed) void this.notify(watch, task, end).catch(() => {})
     }
   }
 
