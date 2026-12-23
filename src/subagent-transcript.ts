@@ -146,6 +146,11 @@ export async function readBackgroundCommands(brain: string, sessionID: string, s
       if (!entry) continue
       seen.add(file)
       const message = object(entry)
+      const timer = expiredTimer(message, sessionID)
+      if (timer) {
+        ends.push({ taskID: timer.taskID, state: "completed" })
+        continue
+      }
       const tool = object(object(message.sourceMetadata).tool)
       const taskID = `${sessionID}/task-${tool.stepIndex}`
       if (message.sender !== taskID || message.recipient !== sessionID || tool.conversationId !== sessionID) continue
@@ -172,9 +177,14 @@ export async function readBackgroundTaskUpdates(brain: string, sessionID: string
       const message = object(await managedJson(root, [...mailbox, file]))
       const taskID = nonempty(message.sender)
       const content = nonempty(message.content)
-      if (!taskID?.startsWith(`${sessionID}/task-`) || message.recipient !== sessionID || !content) continue
+      if (!taskID?.startsWith(`${sessionID}/task-`) || message.recipient !== sessionID) continue
       const timestamp = typeof message.timestamp === "string" ? Date.parse(message.timestamp) : NaN
       if (timestamp < startedAt) continue
+      if (expiredTimer(message, sessionID)) {
+        updates.set(taskID, false)
+        continue
+      }
+      if (!content) continue
       if (taskEnding(taskID, content)) updates.set(taskID, false)
       if (content.startsWith("Background command is still running") && !updates.has(taskID)) updates.set(taskID, true)
     }
@@ -469,6 +479,11 @@ async function readFinishedTasks(root: FileHandle, child: string, results: Map<n
   for (const file of await managedEntries(root, mailbox)) {
     if (!file.endsWith(".json") || !NATIVE_SESSION_ID.test(file.slice(0, -5))) continue
     const message = object(await managedJson(root, [...mailbox, file]))
+    const timer = expiredTimer(message, child)
+    if (timer) {
+      results.set(timer.index, { name: "schedule", text: timer.title, failed: false })
+      continue
+    }
     const tool = object(object(message.sourceMetadata).tool)
     const name = nonempty(object(tool.toolCall).name)
     const index = tool.stepIndex
@@ -478,6 +493,18 @@ async function readFinishedTasks(root: FileHandle, child: string, results: Map<n
     if (message.sender !== taskID || message.recipient !== child || tool.conversationId !== child) continue
     const end = taskEnding(taskID, text)
     if (end) results.set(index, { name, text, failed: end.state !== "completed" })
+  }
+}
+
+// schedule 将原始提醒写在正文里，到期状态和步骤编号分别在标题和 sourceMetadata 顶层。
+function expiredTimer(message: Record<string, unknown>, sessionID: string) {
+  const source = object(message.sourceMetadata)
+  const index = source.stepIndex
+  const title = nonempty(object(message.renderDetails).messageTitle)
+  if (!title?.endsWith(" timer: Timer has expired") || typeof index !== "number" || !Number.isSafeInteger(index)) return
+  const taskID = `${sessionID}/task-${index}`
+  if (message.sender === taskID && message.recipient === sessionID && source.conversationId === sessionID) {
+    return { taskID, index, title }
   }
 }
 

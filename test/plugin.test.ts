@@ -39,6 +39,7 @@ import {
 } from "../src/history-sanitizer.js"
 import { McpRelayServer } from "../src/mcp-relay.js"
 import { BackgroundShells } from "../src/background-shells.js"
+import { readBackgroundTaskUpdates } from "../src/subagent-transcript.js"
 import { elicitationToQuestions, parseQuestionToolAnswers } from "../src/question-bridge.js"
 import { createAcpUserIdTag, markAcpSteerBoundary } from "../src/steering.js"
 import { ACP_SUBAGENT_NOTICE_OPTION, ACP_SUBAGENT_RUN_OPTION, isAcpLocalNotice, SubagentSessions } from "../src/subagent-sessions.js"
@@ -3338,6 +3339,45 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
       expect(notices).toMatchObject([{ description: "task-30 · rtk find .", metadata: { state: "cancelled" } }])
     } finally {
       await bridge.disposeAll()
+      fs.rmSync(brain, { recursive: true, force: true })
+    }
+  })
+
+  test.skipIf(process.platform !== "linux")("releases the timer listener only when AGY reports expiry for the matching task", async () => {
+    const brain = fs.mkdtempSync(path.join(os.tmpdir(), "acp-timer-"))
+    const acp = crypto.randomUUID()
+    const root = path.join(brain, acp, ".system_generated")
+    const taskID = `${acp}/task-89`
+    const events: string[] = []
+    let listener = ""
+    const watcher = new BackgroundShells(makeMockCtx(), brain, async (command) => { listener = command })
+    const writeTimer = (stepIndex: number, title: string) => {
+      fs.writeFileSync(path.join(root, "messages", `${crypto.randomUUID()}.json`), JSON.stringify({
+        sender: taskID, recipient: acp, content: "Check CI status", timestamp: new Date().toISOString(),
+        renderDetails: { messageTitle: title }, sourceMetadata: { conversationId: acp, stepIndex },
+      }))
+    }
+    try {
+      for (const name of ["logs", "messages"]) fs.mkdirSync(path.join(root, name), { recursive: true })
+      watcher.watch("ses_timer", acp, () => false, (_, end) => events.push(end?.state ?? "running"))
+      const content = `Tool is running as a background task with task id: ${taskID}\nTask Description: Timer: 25s, Prompt: Check CI status`
+      const row = { step_index: 89, created_at: new Date().toISOString(), status: "RUNNING", content }
+      fs.writeFileSync(path.join(root, "logs", "transcript.jsonl"), JSON.stringify(row))
+      writeTimer(90, "25s timer: Timer has expired")
+      writeTimer(89, "Timer pending")
+      await watcher.refresh("ses_timer")
+      await waitFor(() => !!listener)
+      expect(events).toEqual(["running"])
+      const dir = /-d '([^']+)'/.exec(listener)?.[1]
+      if (!dir) throw new Error("Missing listener directory")
+      expect(fs.existsSync(dir)).toBe(true)
+      writeTimer(89, "25s timer: Timer has expired")
+      await watcher.refresh("ses_timer")
+      await waitFor(() => !fs.existsSync(dir))
+      expect(events).toEqual(["running", "completed"])
+      expect((await readBackgroundTaskUpdates(brain, acp, 0)).get(taskID)).toBe(false)
+    } finally {
+      watcher.dispose()
       fs.rmSync(brain, { recursive: true, force: true })
     }
   })
