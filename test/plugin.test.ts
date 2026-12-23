@@ -3381,7 +3381,9 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
       await waitFor(() => notices.length >= 3)
       expect(notices.map((n) => n.metadata.state).sort()).toEqual(["cancelled", "completed", "error"])
       expect(notices.find((n) => n.metadata.state === "completed")).toMatchObject({ description: "task-4 · echo ORIGINAL_COMMAND", metadata: { exit: 0 } })
-      expect(notices[0]).toMatchObject({ delivery: "queue", resume: false, metadata: { source: "shell", acpBackground: true } })
+      for (const notice of notices) {
+        expect(notice).toMatchObject({ delivery: "steer", resume: false, metadata: { source: "shell", acpBackground: true } })
+      }
       expect([...running]).toEqual([`${acp}/task-3`])
       watcher.stop("ses_test")
       for (const listener of listeners) {

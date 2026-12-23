@@ -150,7 +150,8 @@ export class BackgroundShells {
       description,
       text: `AGY ${task.taskID} ${end.state}. ${this.logPath(task)}`,
       metadata: { source: "shell", state: end.state, acpBackground: true, ...(end.exit === undefined ? {} : { exit: end.exit }) },
-      delivery: "queue",
+      // 让 OpenCode 在下一次 Step 切换时接收通知，避免新消息持续越过排队的提示。
+      delivery: "steer",
       resume: false,
     }))
   }
